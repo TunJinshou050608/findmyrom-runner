@@ -92,7 +92,7 @@ def test_ci_has_no_production_repair_or_deployment_side_effects():
 def test_operational_service_cadences_and_locks_are_preserved():
     w = load('services.yml')
     assert {s['cron'] for s in w['on']['schedule']} == {'43 */6 * * *'}
-    assert set(w['jobs']) == {'public_index', 'check'}
+    assert set(w['jobs']) == {'public_index', 'check', 'download_health'}
     assert 'sony_bundle' not in str(w['jobs'])
 
 

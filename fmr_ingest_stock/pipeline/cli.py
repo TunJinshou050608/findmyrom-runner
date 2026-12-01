@@ -85,6 +85,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_p = sub.add_parser("status", help="Output JSON status of Outbox, Ledger, and Collectors.")
     _add_common_args(status_p, suppress_defaults=True)
+
+    review_p = sub.add_parser("review-health", help="Verify needs_review downloads off-Cloudflare and self-heal.")
+    _add_common_args(review_p, suppress_defaults=True)
+    review_p.add_argument("--limit", type=int, default=50, help="Maximum needs_review rows to verify.")
+    review_p.add_argument("--sqlite-path", default=None, help="Optional local SQLite path for D1Client.")
+    review_p.add_argument("--apply-schema", action="store_true", help="Ensure download_health tables exist.")
+    review_p.add_argument("--no-dns-check", action="store_true", help="Skip DNS SSRF check (offline dev).")
+    review_p.add_argument("--send-telegram", action="store_true", help="Send HTML summary to TG_OPS_CHAT_ID.")
     return parser
 
 
@@ -168,6 +176,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             db.close()
 
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "review-health":
+        from fmr_ingest_stock.health_review import run_health_review, send_telegram_digest
+
+        db = D1Client(local_sqlite_path=args.sqlite_path)
+        try:
+            res = run_health_review(
+                db,
+                limit=args.limit,
+                apply_schema=bool(args.apply_schema),
+                resolve_dns=not args.no_dns_check,
+            )
+        finally:
+            db.close()
+
+        if args.send_telegram:
+            res["telegram_sent"] = send_telegram_digest(res)
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
