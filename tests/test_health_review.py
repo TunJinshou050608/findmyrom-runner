@@ -52,6 +52,7 @@ def _seed_db(tmp_path: Path) -> D1Client:
         VALUES
           ('fw_dead0000001', 'marble', 'CN', 'OS1.0.1', '14', 'recovery_zip', 'https://bigota.d.miui.com/v1/dead.zip', 'https://bigota.d.miui.com/v1/dead.zip', 'sig'),
           ('fw_cf403000002', 'pd2324', 'CN', 'PD2324_A_14', '14', 'recovery_zip', 'https://sysupgrade.vivo.com/rom/vivo.zip', 'https://sysupgrade.vivo.com/rom/vivo.zip', 'sig'),
+          ('fw_cftimeout04', 'pd2324', 'CN', 'PD2324_A_15', '15', 'recovery_zip', 'https://gauss-compota-c-cn.allawnfs.com/rom/oplus.zip', 'https://gauss-compota-c-cn.allawnfs.com/rom/oplus.zip', 'sig'),
           ('fw_slow0000003', 'marble', 'Global', 'OS1.0.2', '14', 'recovery_zip', 'https://bigota.d.miui.com/v2/ok.zip', 'https://bigota.d.miui.com/v2/ok.zip', 'sig');
         """
     )
@@ -67,6 +68,7 @@ def _seed_db(tmp_path: Path) -> D1Client:
         VALUES
           ('fw_dead0000001', '1', 'xiaomi', 'bigota.d.miui.com', 'http_404', 2, 2, 1, 'probe_fail'),
           ('fw_cf403000002', '1', 'vivo', 'sysupgrade.vivo.com', 'http_403', 5, 0, 1, 'cf_403_suspect'),
+          ('fw_cftimeout04', '1', 'oneplus', 'gauss-compota-c-cn.allawnfs.com', 'timeout', 2, 0, 1, 'probe_fail'),
           ('fw_slow0000003', '1', 'xiaomi', 'bigota.d.miui.com', 'ok', 0, 3, 1, 'frustration_spike');
         """
     )
@@ -81,7 +83,7 @@ def test_runner_health_review_3way_self_healing(tmp_path: Path) -> None:
         url = str(request.url)
         if "dead.zip" in url:
             return httpx.Response(404, text="Not Found")
-        if "vivo.zip" in url or "ok.zip" in url:
+        if "vivo.zip" in url or "ok.zip" in url or "oplus.zip" in url:
             return httpx.Response(
                 206,
                 content=zip_head,
@@ -96,11 +98,14 @@ def test_runner_health_review_3way_self_healing(tmp_path: Path) -> None:
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             summary = run_health_review(db, limit=20, resolve_dns=False, client=client)
 
-        assert summary["reviewed"] == 3
+        assert summary["reviewed"] == 4
         assert len(summary["marked_unavailable"]) == 1
         assert summary["marked_unavailable"][0]["token"] == "fw_dead0000001"
-        assert len(summary["cf_waf_exempted"]) == 1
-        assert summary["cf_waf_exempted"][0]["host"] == "sysupgrade.vivo.com"
+        assert len(summary["cf_waf_exempted"]) == 2
+        assert {x["host"] for x in summary["cf_waf_exempted"]} == {
+            "sysupgrade.vivo.com",
+            "gauss-compota-c-cn.allawnfs.com",
+        }
         assert len(summary["verified_ok"]) == 1
         assert summary["verified_ok"][0]["token"] == "fw_slow0000003"
 

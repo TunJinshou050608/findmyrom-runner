@@ -30,6 +30,14 @@ OZIP_MAGIC = b"OPPOENCRYPT!"
 GZIP_MAGIC = b"\x1f\x8b"
 _RE_CONTENT_RANGE = re.compile(r"^bytes\s+\d+-\d+/(\d+|\*)$", re.IGNORECASE)
 _RE_REFRESH_URL = re.compile(r"^https://findmyrom\.com/stock/refresh/([0-9a-f]{64})$")
+_OPLUS_BROWSER_HOST_REWRITE = {
+    "gauss-componentotacostmanual-cn.allawnfs.com": "gauss-opexcostmanual-cn.allawnfs.com",
+    "gauss-compotacostauto-cn.allawnfs.com": "gauss-opexcostmanual-cn.allawnfs.com",
+    "gauss-cdnctrltrialmanual-cn.allawnfs.com": "gauss-opexcostmanual-cn.allawnfs.com",
+    "gauss-componentotacostmanual-eu.allawnofs.com": "gauss-opexcostmanual-eu.allawnofs.com",
+    "gauss-componentotacostmanual-sg.allawnofs.com": "gauss-opexcostmanual-sg.allawnofs.com",
+    "gauss-componentotacostmanual-in.allawnofs.com": "gauss-opexcostmanual-in.allawnofs.com",
+}
 
 
 @dataclass(frozen=True)
@@ -182,7 +190,12 @@ def _resolve_target_url(db: Any, client: httpx.Client, row: dict[str, Any]) -> t
             headers={"userId": "oplus-ota|16001011", "Accept": "application/json"},
         )
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-            return urljoin(str(source["gate_url"]), resp.headers["location"]), "recovery_zip"
+            resolved = urljoin(str(source["gate_url"]), resp.headers["location"])
+            parts = urlsplit(resolved)
+            rewritten = _OPLUS_BROWSER_HOST_REWRITE.get((parts.hostname or "").lower())
+            if rewritten:
+                resolved = parts._replace(netloc=rewritten).geturl()
+            return resolved, "recovery_zip"
     return None, str(row.get("package_type") or "")
 
 
@@ -316,19 +329,24 @@ def run_health_review(
             elif res.outcome == "ok" and (
                 row.get("last_probe_outcome") == "http_403"
                 or row.get("review_reason") == "cf_403_suspect"
+                or (
+                    row.get("last_probe_outcome") == "timeout"
+                    and int(row.get("consecutive_failures") or 0) >= 2
+                )
             ):
                 host = res.final_host or str(row.get("target_host") or "")
+                cf_reason = str(row.get("last_probe_outcome") or "403")
                 if host:
                     db.execute(
                         """
                         INSERT INTO probe_host_policies (host, brand_id, cf_blocked, note, updated_at)
-                        VALUES (?, ?, 1, 'Auto-exempted: CF 403 vs Runner 206 OK', ?)
+                        VALUES (?, ?, 1, ?, ?)
                         ON CONFLICT(host) DO UPDATE SET
                           cf_blocked = 1,
                           note = excluded.note,
                           updated_at = excluded.updated_at
                         """,
-                        (host, brand_id, now_sec),
+                        (host, brand_id, f"Auto-exempted: CF {cf_reason} vs Runner 206 OK", now_sec),
                     )
                 db.execute(
                     """
