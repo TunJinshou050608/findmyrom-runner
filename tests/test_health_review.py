@@ -132,3 +132,213 @@ def test_runner_health_review_3way_self_healing(tmp_path: Path) -> None:
         assert "fw_slow0000003" in digest
     finally:
         db.close()
+
+
+def test_runner_auto_heals_in_place_and_bridges_superseded_samsung(tmp_path: Path, monkeypatch) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from fmr_core.crypto import build_firmware_payload, verify_signature
+    from fmr_ingest_stock import download_refresh, health_review
+    from fmr_ingest_stock.adapters.base import AdapterRelease
+
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes_raw().hex()
+    pub_hex = priv.public_key().public_bytes_raw().hex()
+
+    db_path = tmp_path / "test_auto_heal.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE brands (id TEXT PRIMARY KEY, name TEXT NOT NULL, bl_unlock_status TEXT NOT NULL);
+        CREATE TABLE devices (
+            codename TEXT PRIMARY KEY,
+            brand_id TEXT NOT NULL,
+            marketing_name TEXT NOT NULL,
+            model_numbers_json TEXT NOT NULL DEFAULT '[]',
+            boot_partition_type TEXT NOT NULL DEFAULT 'init_boot',
+            has_vbmeta INTEGER DEFAULT 1
+        );
+        CREATE TABLE stock_firmwares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            public_token TEXT UNIQUE NOT NULL,
+            device_codename TEXT NOT NULL,
+            model_code TEXT,
+            region_code TEXT NOT NULL,
+            version_str TEXT NOT NULL,
+            android_version TEXT NOT NULL,
+            package_type TEXT NOT NULL,
+            file_size_str TEXT,
+            md5_or_sha256 TEXT,
+            original_official_url TEXT NOT NULL,
+            fast_cdn_url TEXT NOT NULL,
+            published_date TEXT,
+            ed25519_signature TEXT NOT NULL,
+            extract_status TEXT DEFAULT 'pending',
+            updated_at INTEGER DEFAULT 0
+        );
+        CREATE TABLE brand_universal_tools (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            public_token TEXT UNIQUE NOT NULL,
+            brand_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            target_redirect_url TEXT NOT NULL
+        );
+        CREATE TABLE firmware_delivery_specs (
+            public_token TEXT PRIMARY KEY,
+            delivery_mode TEXT NOT NULL,
+            resolver_json TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        INSERT INTO brands VALUES ('oneplus', 'OnePlus', 'supported'), ('samsung', 'Samsung', 'supported');
+        INSERT INTO devices(codename, brand_id, marketing_name, model_numbers_json)
+        VALUES ('oneplus-pjz110', 'oneplus', 'OnePlus 13', '["PJZ110"]'),
+               ('samsung-sm-s936b', 'samsung', 'Galaxy S25+', '["SM-S936B"]');
+        """
+    )
+
+    old_sam_src = {
+        "schema": 1,
+        "vendor": "samsung",
+        "model": "SM-S936B",
+        "region": "EUX",
+        "version": "S936BXXS1OLD/S936BOXM1OLD/S936BXXS1OLD/S936BXXS1OLD",
+        "filename": "SM-S936B_1_old.zip.enc4",
+        "path": "/SM-S936B/EUX/",
+        "size": 5000000000,
+    }
+    old_sam_hash = download_refresh.fingerprint(old_sam_src)
+    old_sam_url = f"https://findmyrom.com/stock/refresh/{old_sam_hash}"
+
+    conn.execute(
+        "INSERT INTO stock_firmwares(public_token, device_codename, model_code, region_code, version_str, android_version, package_type, original_official_url, fast_cdn_url, ed25519_signature) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("fw_oplus0000001", "oneplus-pjz110", "PJZ110", "CN", "PJZ110_15.0.0.205", "15", "recovery_zip", "https://gauss-opexcostmanual-cn.allawnfs.com/expired.zip", "https://gauss-opexcostmanual-cn.allawnfs.com/expired.zip", "old_sig"),
+    )
+    conn.execute(
+        "INSERT INTO stock_firmwares(public_token, device_codename, model_code, region_code, version_str, android_version, package_type, original_official_url, fast_cdn_url, ed25519_signature) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("fw_samold000001", "samsung-sm-s936b", "SM-S936B", "EUX", old_sam_src["version"], "15", "samsung_encrypted", old_sam_url, old_sam_url, "old_sam_sig"),
+    )
+    conn.execute(
+        "INSERT INTO firmware_delivery_specs VALUES (?,?,?,?,1)",
+        ("fw_samold000001", "resolver_fus", json.dumps({"source": old_sam_src}), old_sam_hash),
+    )
+    conn.commit()
+    conn.close()
+
+    db = D1Client(local_sqlite_path=str(db_path))
+    download_health_schema.ensure(db, apply=True)
+    firmware_metadata_schema.ensure(db, apply=True)
+    db.execute_script(
+        """
+        INSERT INTO download_health (public_token, line, brand_id, target_host, last_probe_outcome, consecutive_failures, needs_review, review_reason)
+        VALUES
+          ('fw_oplus0000001', '1', 'oneplus', 'gauss-opexcostmanual-cn.allawnfs.com', 'http_404', 2, 1, 'probe_fail'),
+          ('fw_samold000001', '1', 'samsung', 'neofussvr.sslcs.cdngc.net', 'http_404', 2, 1, 'probe_fail');
+        """
+    )
+
+    class FakeSmartFUS:
+        def __init__(self, _client):
+            pass
+        def binary_info(self, model, region, version):
+            raise health_review.FirmwareUnavailable("superseded")
+
+    oplus_ref_src = {
+        "schema": 1,
+        "vendor": "oneplus",
+        "version": "PJZ110_15.0.0.205",
+        "gate_url": "https://component-ota-cn.allawntech.com/downloadCheck?token=fresh",
+        "filename": "PJZ110.zip",
+    }
+    oplus_ref_url = f"https://findmyrom.com/stock/refresh/{download_refresh.fingerprint(oplus_ref_src)}"
+
+    new_sam_src = {
+        "schema": 1,
+        "vendor": "samsung",
+        "model": "SM-S936B",
+        "region": "EUX",
+        "version": "S936BXXS2NEW/S936BOXM2NEW/S936BXXS2NEW/S936BXXS2NEW",
+        "filename": "SM-S936B_2_new.zip.enc4",
+        "path": "/SM-S936B/EUX/",
+        "size": 5200000000,
+    }
+    new_sam_url = f"https://findmyrom.com/stock/refresh/{download_refresh.fingerprint(new_sam_src)}"
+
+    class FakeAdapter:
+        def __init__(self, kind):
+            self.kind = kind
+        def fetch_releases(self, device, http):
+            if self.kind == "oneplus":
+                return [
+                    AdapterRelease(
+                        device_codename=device.codename,
+                        model_code="PJZ110",
+                        region_code="CN",
+                        version_str="PJZ110_15.0.0.205",
+                        android_version="15",
+                        package_type="recovery_zip",
+                        original_official_url=oplus_ref_url,
+                        fast_cdn_url=oplus_ref_url,
+                        delivery_mode="resolver_oplus",
+                        resolver_meta={"source": oplus_ref_src},
+                    )
+                ]
+            return [
+                AdapterRelease(
+                    device_codename=device.codename,
+                    model_code="SM-S936B",
+                    region_code="EUX",
+                    version_str=new_sam_src["version"],
+                    android_version="15",
+                    package_type="samsung_encrypted",
+                    original_official_url=new_sam_url,
+                    fast_cdn_url=new_sam_url,
+                    delivery_mode="resolver_fus",
+                    resolver_meta={"source": new_sam_src},
+                )
+            ]
+
+    monkeypatch.setattr(health_review, "SmartFUS", FakeSmartFUS)
+    monkeypatch.setattr(health_review, "get_adapter", lambda brand, **_kw: FakeAdapter(brand))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "expired.zip" in str(request.url):
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            summary = run_health_review(
+                db,
+                limit=20,
+                resolve_dns=False,
+                client=client,
+                private_key_hex=priv_hex,
+            )
+
+        assert summary["reviewed"] == 2
+        assert len(summary["healed_in_place"]) == 1
+        assert summary["healed_in_place"][0]["token"] == "fw_oplus0000001"
+        assert len(summary["superseded_healed"]) == 1
+        assert summary["superseded_healed"][0]["token"] == "fw_samold000001"
+        rep_token = summary["superseded_healed"][0]["replacement_token"]
+
+        # Verify in-place healed OPlus row has new refresh URL + valid Ed25519 signature
+        opl = db.query("SELECT fast_cdn_url, ed25519_signature FROM stock_firmwares WHERE public_token = 'fw_oplus0000001'")[0]
+        assert opl["fast_cdn_url"] == oplus_ref_url
+        assert verify_signature(build_firmware_payload("fw_oplus0000001", oplus_ref_url), opl["ed25519_signature"], pub_hex)
+
+        # Verify new Samsung row exists with valid Ed25519 signature and old row bridges to it
+        sam_new = db.query("SELECT fast_cdn_url, ed25519_signature FROM stock_firmwares WHERE public_token = ?", (rep_token,))[0]
+        assert sam_new["fast_cdn_url"] == new_sam_url
+        assert verify_signature(build_firmware_payload(rep_token, new_sam_url), sam_new["ed25519_signature"], pub_hex)
+
+        old_meta = json.loads(db.query("SELECT metadata_json FROM firmware_metadata WHERE public_token = 'fw_samold000001'")[0]["metadata_json"])
+        assert old_meta["availability"] == "unavailable"
+        assert old_meta["superseded_by_token"] == rep_token
+        assert old_meta["superseded_by_version"] == new_sam_src["version"]
+
+        digest = format_digest_html(summary)
+        assert "fw_oplus0000001" in digest
+        assert rep_token in digest
+    finally:
+        db.close()

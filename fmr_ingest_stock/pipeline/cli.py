@@ -182,6 +182,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "review-health":
         from fmr_ingest_stock.health_review import run_health_review, send_telegram_digest
 
+        priv_key = ""
+        for env_name in ("SIGN_PRIVATE_KEY_HEX", "ED25519_PRIVATE_KEY_HEX", "FMR_ED25519_PRIVATE_KEY"):
+            priv_key = os.environ.get(env_name, "").strip()
+            if priv_key:
+                break
+
         db = D1Client(local_sqlite_path=args.sqlite_path)
         try:
             res = run_health_review(
@@ -189,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 limit=args.limit,
                 apply_schema=bool(args.apply_schema),
                 resolve_dns=not args.no_dns_check,
+                private_key_hex=priv_key or None,
             )
         finally:
             db.close()

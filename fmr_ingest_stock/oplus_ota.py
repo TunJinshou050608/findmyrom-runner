@@ -24,7 +24,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -192,16 +192,23 @@ def zero_tail_seed_version(model: str, branch: str = 'A') -> str:
 
 
 def clean_oplus_cdn_url(url: str) -> str:
-    """Strip `/remove-<32hex>` path segment from `*.allawnfs.com` CDN URLs."""
+    """Strip `/remove-<32hex>` path segment from unsigned `*.allawnfs.com` / `*.allawnofs.com` CDN URLs."""
     cleaned = (url or '').strip()
     if not cleaned:
         return cleaned
     parsed = urlsplit(cleaned)
     host_lower = (parsed.hostname or '').lower()
-    if host_lower == 'allawnfs.com' or host_lower.endswith('.allawnfs.com'):
-        new_path = _RE_REMOVE_HEX_SEGMENT.sub('', parsed.path or '') or '/'
-        if new_path != parsed.path:
-            return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+    if (
+        host_lower == 'allawnfs.com'
+        or host_lower.endswith('.allawnfs.com')
+        or host_lower == 'allawnofs.com'
+        or host_lower.endswith('.allawnofs.com')
+    ):
+        sig_keys = {'signature', 'sign', 'expires', 'token', 'auth_key', 'authkey', 'x-amz-signature', 'x-oss-signature', 'x-goog-signature', 't'}
+        if not ({k.lower() for k in parse_qs(parsed.query)} & sig_keys):
+            new_path = _RE_REMOVE_HEX_SEGMENT.sub('', parsed.path or '') or '/'
+            if new_path != parsed.path:
+                return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
     return cleaned
 
 

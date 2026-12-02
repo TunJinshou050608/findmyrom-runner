@@ -15,7 +15,14 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from fmr_core import download_health_schema, firmware_metadata_schema
-from fmr_ingest_stock.cdn_rewriter import validate_official_download_url
+from fmr_core.crypto import generate_public_token, sign_firmware
+from fmr_core.extraction_policy import extraction_eligible
+from fmr_core.publish_spec import canonical_version_str
+from fmr_ingest_stock import download_refresh
+from fmr_ingest_stock.adapters import AdapterDevice, OfficialMetadataHTTP, get_adapter
+from fmr_ingest_stock.cdn_rewriter import FAST_HOST, rewrite_to_fast_cdn, validate_official_download_url
+from fmr_ingest_stock.oplus_ota import clean_oplus_cdn_url
+from fmr_ingest_stock.samsung_fus import FirmwareUnavailable, FUSAuthError, SmartFUS
 
 FORBIDDEN_CONTENT_TYPES = (
     "text/html",
@@ -159,6 +166,27 @@ def probe_url_off_cf(
     return RunnerProbeResult("http_error", 0, "redirect_exhausted", (urlsplit(current).hostname or "").lower())
 
 
+def _load_refresh_source(db: Any, raw_url: str) -> dict[str, Any] | None:
+    m = _RE_REFRESH_URL.match(str(raw_url or ""))
+    if not m:
+        return None
+    try:
+        spec = db.query(
+            "SELECT resolver_json FROM firmware_delivery_specs WHERE content_hash = ? LIMIT 1",
+            (m.group(1),),
+        )
+    except Exception:
+        spec = []
+    if not spec:
+        return None
+    try:
+        parsed = json.loads(spec[0]["resolver_json"])
+        source = parsed.get("source") if isinstance(parsed, dict) and "source" in parsed else parsed
+    except Exception:
+        return None
+    return source if isinstance(source, dict) else None
+
+
 def _resolve_target_url(db: Any, client: httpx.Client, row: dict[str, Any]) -> tuple[str | None, str]:
     token = str(row["public_token"])
     line = str(row.get("line") or "1")
@@ -167,22 +195,11 @@ def _resolve_target_url(db: Any, client: httpx.Client, row: dict[str, Any]) -> t
     raw = row.get("original_official_url") if line == "2" else row.get("fast_cdn_url")
     if not raw:
         return None, ""
-    m = _RE_REFRESH_URL.match(str(raw))
-    if not m:
+    if not _RE_REFRESH_URL.match(str(raw)):
         return str(raw), str(row.get("package_type") or "")
 
-    spec = db.query(
-        "SELECT resolver_json FROM firmware_delivery_specs WHERE content_hash = ? LIMIT 1",
-        (m.group(1),),
-    )
-    if not spec:
-        return None, str(row.get("package_type") or "")
-    try:
-        parsed = json.loads(spec[0]["resolver_json"])
-        source = parsed.get("source") if isinstance(parsed, dict) and "source" in parsed else parsed
-    except Exception:
-        return None, str(row.get("package_type") or "")
-    if not isinstance(source, dict):
+    source = _load_refresh_source(db, str(raw))
+    if not source:
         return None, str(row.get("package_type") or "")
     if source.get("vendor") in ("oneplus", "oppo", "realme") and source.get("gate_url"):
         resp = client.get(
@@ -195,11 +212,59 @@ def _resolve_target_url(db: Any, client: httpx.Client, row: dict[str, Any]) -> t
             rewritten = _OPLUS_BROWSER_HOST_REWRITE.get((parts.hostname or "").lower())
             if rewritten:
                 resolved = parts._replace(netloc=rewritten).geturl()
-            return resolved, "recovery_zip"
+            return clean_oplus_cdn_url(resolved), "recovery_zip"
     return None, str(row.get("package_type") or "")
 
 
-def _build_unavailable_metadata(row: dict[str, Any], reason: str) -> tuple[str, str]:
+def _probe_row(
+    db: Any,
+    client: httpx.Client,
+    row: dict[str, Any],
+    *,
+    resolve_dns: bool,
+) -> tuple[RunnerProbeResult | None, str]:
+    token = str(row["public_token"])
+    line = str(row.get("line") or "1")
+    brand_id = str(row.get("brand_id") or "other")
+    raw = row.get("original_official_url") if line == "2" else row.get("fast_cdn_url")
+    if token.startswith("fw_") and raw and _RE_REFRESH_URL.match(str(raw)):
+        source = _load_refresh_source(db, str(raw))
+        if source and source.get("vendor") == "samsung":
+            try:
+                info = SmartFUS(client).binary_info(
+                    str(source["model"]),
+                    str(source["region"]),
+                    str(source["version"]),
+                )
+                if info.get("version") == str(source["version"]):
+                    return RunnerProbeResult("ok", 200, "ok", "neofussvr.sslcs.cdngc.net"), "samsung_encrypted"
+                return RunnerProbeResult("http_404", 404, "fus_superseded", "neofussvr.sslcs.cdngc.net"), "samsung_encrypted"
+            except FirmwareUnavailable:
+                return RunnerProbeResult("http_404", 404, "fus_superseded", "neofussvr.sslcs.cdngc.net"), "samsung_encrypted"
+            except (FUSAuthError, ValueError, httpx.HTTPError) as exc:
+                return RunnerProbeResult("http_error", 502, str(exc)[:120], "neofussvr.sslcs.cdngc.net"), "samsung_encrypted"
+
+    target_url, pkg_type = _resolve_target_url(db, client, row)
+    if not target_url:
+        return None, pkg_type
+    res = probe_url_off_cf(
+        client,
+        url=target_url,
+        brand=brand_id,
+        token=token,
+        package_type=pkg_type,
+        resolve_dns=resolve_dns,
+    )
+    return res, pkg_type
+
+
+def _build_unavailable_metadata(
+    row: dict[str, Any],
+    reason: str,
+    *,
+    superseded_by_token: str | None = None,
+    superseded_by_version: str | None = None,
+) -> tuple[str, str]:
     existing: dict[str, Any] = {}
     raw_json = row.get("metadata_json")
     if isinstance(raw_json, str) and raw_json.strip():
@@ -220,9 +285,527 @@ def _build_unavailable_metadata(row: dict[str, Any], reason: str) -> tuple[str, 
         "availability": "unavailable",
         "unavailable_reason": f"RunnerHealthVerified:{reason}",
     }
+    if superseded_by_token:
+        merged["superseded_by_token"] = superseded_by_token
+    if superseded_by_version:
+        merged["superseded_by_version"] = superseded_by_version
     serialized = json.dumps(merged, separators=(",", ":"), sort_keys=True)
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     return serialized, digest
+
+
+def _upsert_metadata_row(db: Any, token: str, meta_doc: dict[str, Any], now_sec: int) -> None:
+    serialized = json.dumps(meta_doc, separators=(",", ":"), sort_keys=True)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    db.execute(
+        """
+        INSERT INTO firmware_metadata (public_token, metadata_json, content_hash, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(public_token) DO UPDATE SET
+          metadata_json = excluded.metadata_json,
+          content_hash = excluded.content_hash,
+          updated_at = excluded.updated_at
+        """,
+        (token, serialized, digest, now_sec),
+    )
+
+
+def _upsert_delivery_spec_row(db: Any, token: str, rel: Any, now_sec: int) -> None:
+    if not getattr(rel, "resolver_meta", None):
+        return
+    resolver_meta = dict(rel.resolver_meta) if isinstance(rel.resolver_meta, dict) else rel.resolver_meta
+    if not isinstance(resolver_meta, dict):
+        return
+    raw_source = resolver_meta.get("source") if isinstance(resolver_meta.get("source"), dict) else resolver_meta
+    if rel.delivery_mode in ("resolver_fus", "resolver_oplus") or str(rel.fast_cdn_url).startswith("https://findmyrom.com/stock/refresh/"):
+        content_hash = download_refresh.fingerprint(raw_source)
+    else:
+        canonical = json.dumps(resolver_meta, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        content_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    resolver_json = json.dumps(resolver_meta, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        db.execute(
+            """
+            INSERT INTO firmware_delivery_specs (public_token, delivery_mode, resolver_json, content_hash, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(public_token) DO UPDATE SET
+              delivery_mode = excluded.delivery_mode,
+              resolver_json = excluded.resolver_json,
+              content_hash = excluded.content_hash,
+              updated_at = excluded.updated_at
+            """,
+            (token, rel.delivery_mode, resolver_json, content_hash, now_sec),
+        )
+    except Exception:
+        pass
+
+
+def _find_existing_sibling(db: Any, *, device_codename: str | None, region_code: str | None, exclude_token: str) -> tuple[str, str] | None:
+    if not device_codename or not region_code:
+        return None
+    try:
+        rows = db.query(
+            """
+            SELECT f.public_token, f.version_str, m.metadata_json
+            FROM stock_firmwares f
+            LEFT JOIN firmware_metadata m ON m.public_token = f.public_token
+            WHERE f.device_codename = ? AND f.region_code = ? AND f.public_token != ?
+            ORDER BY COALESCE(f.published_date, '') DESC, f.id DESC
+            LIMIT 8
+            """,
+            (device_codename, region_code, exclude_token),
+        )
+    except Exception:
+        return None
+    for r in rows:
+        raw_meta = r.get("metadata_json")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                if json.loads(raw_meta).get("availability") == "unavailable":
+                    continue
+            except Exception:
+                pass
+        return str(r["public_token"]), str(r.get("version_str") or r["public_token"])
+    return None
+
+
+def _build_targeted_adapter_device(db: Any, row: dict[str, Any], brand_id: str) -> AdapterDevice | None:
+    codename = str(row.get("device_codename") or "").strip()
+    if not codename:
+        return None
+    dev_rows: list[dict[str, Any]] = []
+    try:
+        dev_rows = db.query(
+            "SELECT codename, brand_id, marketing_name, model_numbers_json, boot_partition_type, has_vbmeta FROM devices WHERE codename = ? LIMIT 1",
+            (codename,),
+        )
+    except Exception:
+        dev_rows = []
+    dev = dev_rows[0] if dev_rows else {}
+    models: list[str] = []
+    raw_models = dev.get("model_numbers_json")
+    if isinstance(raw_models, str) and raw_models.strip():
+        try:
+            for item in json.loads(raw_models):
+                s = str(item).strip()
+                if s and s not in models:
+                    models.append(s)
+        except Exception:
+            pass
+    for extra in (row.get("model_code"),):
+        if extra and str(extra).strip() not in models:
+            models.append(str(extra).strip())
+    ver_str = str(row.get("version_str") or "").strip()
+    if brand_id in ("oneplus", "oppo", "realme") and "_" in ver_str:
+        prefix = ver_str.split("_", 1)[0].strip()
+        if prefix and prefix not in models:
+            models.append(prefix)
+
+    vendor_meta: dict[str, Any] = {"models": list(models)}
+    region = str(row.get("region_code") or "").strip()
+    if brand_id == "xiaomi":
+        m = re.search(r"\.([A-Z])([A-Z]{2})([A-Z]{2}XM)$", ver_str.split("__", 1)[0], re.IGNORECASE)
+        if m:
+            letter_map = {"O": 8, "P": 9, "Q": 10, "R": 11, "S": 12, "T": 13, "U": 14, "V": 15, "W": 16, "X": 17}
+            av = letter_map.get(m.group(1).upper())
+            vendor_meta["tag"] = m.group(2).upper()
+            if region:
+                vendor_meta["regions"] = [region]
+            if av:
+                vendor_meta["android_versions"] = [av]
+
+    return AdapterDevice(
+        codename=codename,
+        brand_id=brand_id,
+        marketing_name=str(dev.get("marketing_name") or codename),
+        model_numbers=tuple(models),
+        boot_partition_type=str(dev.get("boot_partition_type") or "init_boot"),
+        has_vbmeta=int(dev.get("has_vbmeta") if dev.get("has_vbmeta") is not None else 1),
+        vendor_meta=vendor_meta,
+    )
+
+
+def _attempt_static_sanitize_heal(
+    db: Any,
+    client: httpx.Client,
+    *,
+    row: dict[str, Any],
+    brand_id: str,
+    token: str,
+    line: str,
+    pkg_type: str,
+    private_key_hex: str,
+    resolve_dns: bool,
+    now_sec: int,
+) -> str | None:
+    fast_url = str(row.get("fast_cdn_url") or "")
+    if not fast_url or _RE_REFRESH_URL.match(fast_url):
+        return None
+    candidate: str | None = None
+    if brand_id in ("oneplus", "oppo", "realme"):
+        cleaned = clean_oplus_cdn_url(fast_url)
+        parts = urlsplit(cleaned)
+        rewritten = _OPLUS_BROWSER_HOST_REWRITE.get((parts.hostname or "").lower())
+        if rewritten:
+            cleaned = parts._replace(netloc=rewritten).geturl()
+        if cleaned != fast_url:
+            candidate = cleaned
+    elif brand_id == "xiaomi":
+        try:
+            rewritten = rewrite_to_fast_cdn("xiaomi", fast_url)
+            if rewritten != fast_url:
+                candidate = rewritten
+        except Exception:
+            candidate = None
+
+    if not candidate:
+        return None
+    probe = probe_url_off_cf(client, url=candidate, brand=brand_id, token=token, package_type=pkg_type, resolve_dns=resolve_dns)
+    if probe.outcome != "ok":
+        return None
+
+    sig = sign_firmware(public_token=token, fast_cdn_url=candidate, private_key_hex=private_key_hex)
+    db.execute(
+        "UPDATE stock_firmwares SET original_official_url = ?, fast_cdn_url = ?, ed25519_signature = ?, updated_at = ? WHERE public_token = ?",
+        (candidate, candidate, sig, now_sec, token),
+    )
+    db.execute(
+        """
+        UPDATE download_health
+        SET needs_review = 0,
+            consecutive_failures = 0,
+            recent_reports = 0,
+            recent_bounces = 0,
+            target_host = ?,
+            last_reviewed_at = ?,
+            last_runner_outcome = 'healed_in_place',
+            updated_at = ?
+        WHERE public_token = ? AND line = ?
+        """,
+        (probe.final_host, now_sec, now_sec, token, line),
+    )
+    return candidate
+
+
+def _upsert_replacement_release(
+    db: Any,
+    *,
+    rel: Any,
+    brand_id: str,
+    private_key_hex: str,
+    now_sec: int,
+) -> tuple[str, str]:
+    existing = db.query(
+        """
+        SELECT public_token FROM stock_firmwares
+        WHERE device_codename = ?
+          AND COALESCE(NULLIF(model_code, ''), device_codename) = COALESCE(NULLIF(?, ''), ?)
+          AND region_code = ?
+          AND version_str = ?
+          AND package_type = ?
+        LIMIT 1
+        """,
+        (
+            rel.device_codename,
+            rel.model_code or "",
+            rel.device_codename,
+            rel.region_code,
+            rel.version_str,
+            rel.package_type,
+        ),
+    )
+    rep_token = str(existing[0]["public_token"]) if existing else generate_public_token("fw")
+    sig = sign_firmware(public_token=rep_token, fast_cdn_url=rel.fast_cdn_url, private_key_hex=private_key_hex)
+    ext_status = "pending" if extraction_eligible(brand_id, rel.package_type, rel.fast_cdn_url) else "skipped"
+
+    if existing:
+        db.execute(
+            """
+            UPDATE stock_firmwares
+            SET model_code = ?, android_version = ?, file_size_str = COALESCE(?, file_size_str),
+                md5_or_sha256 = COALESCE(?, md5_or_sha256), original_official_url = ?,
+                fast_cdn_url = ?, published_date = COALESCE(?, published_date),
+                ed25519_signature = ?, updated_at = ?
+            WHERE public_token = ?
+            """,
+            (
+                rel.model_code,
+                rel.android_version,
+                rel.file_size_str,
+                rel.md5_or_sha256,
+                rel.original_official_url,
+                rel.fast_cdn_url,
+                rel.published_date,
+                sig,
+                now_sec,
+                rep_token,
+            ),
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO stock_firmwares (
+                public_token, device_codename, region_code, model_code, version_str,
+                android_version, package_type, file_size_str, md5_or_sha256,
+                original_official_url, fast_cdn_url, published_date,
+                ed25519_signature, extract_status, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rep_token,
+                rel.device_codename,
+                rel.region_code,
+                rel.model_code,
+                rel.version_str,
+                rel.android_version,
+                rel.package_type,
+                rel.file_size_str,
+                rel.md5_or_sha256,
+                rel.original_official_url,
+                rel.fast_cdn_url,
+                rel.published_date,
+                sig,
+                ext_status,
+                now_sec,
+            ),
+        )
+
+    _upsert_delivery_spec_row(db, rep_token, rel, now_sec)
+    meta_doc = {
+        "schema": 1,
+        "vendor": brand_id,
+        "display_version": getattr(rel, "display_version", None) or rel.version_str,
+        "raw_version": getattr(rel, "raw_version", None) or rel.version_str,
+        "region": rel.region_code,
+        "availability": "available",
+    }
+    _upsert_metadata_row(db, rep_token, meta_doc, now_sec)
+    return rep_token, str(rel.version_str)
+
+
+def _attempt_auto_heal_firmware(
+    db: Any,
+    client: httpx.Client,
+    *,
+    row: dict[str, Any],
+    brand_id: str,
+    token: str,
+    line: str,
+    pkg_type: str,
+    reason: str,
+    private_key_hex: str | None,
+    resolve_dns: bool,
+    now_sec: int,
+    summary: dict[str, Any],
+) -> bool:
+    if private_key_hex:
+        healed_url = _attempt_static_sanitize_heal(
+            db,
+            client,
+            row=row,
+            brand_id=brand_id,
+            token=token,
+            line=line,
+            pkg_type=pkg_type,
+            private_key_hex=private_key_hex,
+            resolve_dns=resolve_dns,
+            now_sec=now_sec,
+        )
+        if healed_url:
+            summary["healed_in_place"].append(
+                {"token": token, "brand": brand_id, "device": row.get("device_codename"), "method": "static_sanitize"}
+            )
+            return True
+
+        adapter_device = _build_targeted_adapter_device(db, row, brand_id)
+        if adapter_device is not None:
+            try:
+                if brand_id == "samsung" and row.get("region_code"):
+                    adapter = get_adapter("samsung", cscs=(str(row["region_code"]),))
+                else:
+                    adapter = get_adapter(brand_id)
+                http = OfficialMetadataHTTP(client=client)
+                releases = adapter.fetch_releases(adapter_device, http)
+            except Exception:
+                releases = []
+
+            verified: list[Any] = []
+            for rel in releases:
+                if rel.delivery_mode in ("resolver_fus", "resolver_oplus", "r2_bundle"):
+                    verified.append(rel)
+                else:
+                    p = probe_url_off_cf(
+                        client,
+                        url=rel.fast_cdn_url,
+                        brand=brand_id,
+                        token=token,
+                        package_type=rel.package_type,
+                        resolve_dns=resolve_dns,
+                    )
+                    if p.outcome == "ok":
+                        verified.append(rel)
+
+            target_region = str(row.get("region_code") or "")
+            target_ver = str(row.get("version_str") or "")
+            target_model = str(row.get("model_code") or "").strip()
+            same_build = next(
+                (
+                    r
+                    for r in verified
+                    if r.region_code == target_region
+                    and r.version_str == target_ver
+                    and (not target_model or not r.model_code or r.model_code == target_model)
+                ),
+                None,
+            )
+            if same_build is not None:
+                sig = sign_firmware(public_token=token, fast_cdn_url=same_build.fast_cdn_url, private_key_hex=private_key_hex)
+                db.execute(
+                    """
+                    UPDATE stock_firmwares
+                    SET original_official_url = ?, fast_cdn_url = ?,
+                        file_size_str = COALESCE(?, file_size_str),
+                        md5_or_sha256 = COALESCE(?, md5_or_sha256),
+                        ed25519_signature = ?, updated_at = ?
+                    WHERE public_token = ?
+                    """,
+                    (
+                        same_build.original_official_url,
+                        same_build.fast_cdn_url,
+                        same_build.file_size_str,
+                        same_build.md5_or_sha256,
+                        sig,
+                        now_sec,
+                        token,
+                    ),
+                )
+                _upsert_delivery_spec_row(db, token, same_build, now_sec)
+                _upsert_metadata_row(
+                    db,
+                    token,
+                    {
+                        "schema": 1,
+                        "vendor": brand_id,
+                        "display_version": getattr(same_build, "display_version", None) or target_ver,
+                        "raw_version": getattr(same_build, "raw_version", None) or target_ver,
+                        "region": target_region or "Global",
+                        "availability": "available",
+                    },
+                    now_sec,
+                )
+                db.execute(
+                    """
+                    UPDATE download_health
+                    SET needs_review = 0, consecutive_failures = 0, recent_reports = 0, recent_bounces = 0,
+                        last_reviewed_at = ?, last_runner_outcome = 'healed_in_place', updated_at = ?
+                    WHERE public_token = ? AND line = ?
+                    """,
+                    (now_sec, now_sec, token, line),
+                )
+                summary["healed_in_place"].append(
+                    {"token": token, "brand": brand_id, "device": row.get("device_codename"), "method": "adapter_refresh"}
+                )
+                return True
+
+            newer = [
+                r
+                for r in verified
+                if r.region_code == target_region
+                and r.version_str != target_ver
+                and (not target_model or not r.model_code or r.model_code == target_model)
+            ]
+            if newer:
+                rep_token = ""
+                rep_ver = ""
+                for idx, rel in enumerate(newer):
+                    up_token, up_ver = _upsert_replacement_release(
+                        db, rel=rel, brand_id=brand_id, private_key_hex=private_key_hex, now_sec=now_sec
+                    )
+                    if idx == 0:
+                        rep_token, rep_ver = up_token, up_ver
+                meta_json, content_hash = _build_unavailable_metadata(
+                    row,
+                    f"SupersededBy:{rep_ver}",
+                    superseded_by_token=rep_token,
+                    superseded_by_version=rep_ver,
+                )
+                db.execute(
+                    """
+                    INSERT INTO firmware_metadata (public_token, metadata_json, content_hash, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(public_token) DO UPDATE SET
+                      metadata_json = excluded.metadata_json,
+                      content_hash = excluded.content_hash,
+                      updated_at = excluded.updated_at
+                    """,
+                    (token, meta_json, content_hash, now_sec),
+                )
+                db.execute(
+                    """
+                    UPDATE download_health
+                    SET needs_review = 0, consecutive_failures = 0,
+                        last_reviewed_at = ?, last_runner_outcome = 'superseded_healed', updated_at = ?
+                    WHERE public_token = ? AND line = ?
+                    """,
+                    (now_sec, now_sec, token, line),
+                )
+                summary["superseded_healed"].append(
+                    {
+                        "token": token,
+                        "replacement_token": rep_token,
+                        "replacement_version": rep_ver,
+                        "brand": brand_id,
+                        "device": row.get("device_codename"),
+                    }
+                )
+                return True
+
+    sibling = _find_existing_sibling(
+        db,
+        device_codename=row.get("device_codename"),
+        region_code=row.get("region_code"),
+        exclude_token=token,
+    )
+    if sibling:
+        sib_token, sib_ver = sibling
+        meta_json, content_hash = _build_unavailable_metadata(
+            row,
+            reason,
+            superseded_by_token=sib_token,
+            superseded_by_version=sib_ver,
+        )
+        db.execute(
+            """
+            INSERT INTO firmware_metadata (public_token, metadata_json, content_hash, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(public_token) DO UPDATE SET
+              metadata_json = excluded.metadata_json,
+              content_hash = excluded.content_hash,
+              updated_at = excluded.updated_at
+            """,
+            (token, meta_json, content_hash, now_sec),
+        )
+        db.execute(
+            """
+            UPDATE download_health
+            SET needs_review = 0, last_reviewed_at = ?, last_runner_outcome = 'superseded_healed', updated_at = ?
+            WHERE public_token = ? AND line = ?
+            """,
+            (now_sec, now_sec, token, line),
+        )
+        summary["superseded_healed"].append(
+            {
+                "token": token,
+                "replacement_token": sib_token,
+                "replacement_version": sib_ver,
+                "brand": brand_id,
+                "device": row.get("device_codename"),
+            }
+        )
+        return True
+
+    return False
 
 
 def run_health_review(
@@ -232,6 +815,7 @@ def run_health_review(
     apply_schema: bool = False,
     resolve_dns: bool = True,
     client: httpx.Client | None = None,
+    private_key_hex: str | None = None,
 ) -> dict[str, Any]:
     download_health_schema.ensure(db, apply=apply_schema)
     firmware_metadata_schema.ensure(db, apply=apply_schema)
@@ -241,7 +825,7 @@ def run_health_review(
         SELECT
           h.public_token, h.line, h.brand_id, h.target_host, h.last_probe_outcome,
           h.consecutive_failures, h.recent_reports, h.recent_bounces, h.review_reason,
-          f.device_codename, f.region_code, f.version_str, f.package_type,
+          f.device_codename, f.model_code, f.region_code, f.version_str, f.package_type,
           f.original_official_url, f.fast_cdn_url,
           t.target_redirect_url,
           m.metadata_json
@@ -262,6 +846,8 @@ def run_health_review(
 
     summary: dict[str, Any] = {
         "reviewed": 0,
+        "healed_in_place": [],
+        "superseded_healed": [],
         "marked_unavailable": [],
         "cf_waf_exempted": [],
         "verified_ok": [],
@@ -273,8 +859,8 @@ def run_health_review(
             token = str(row["public_token"])
             line = str(row["line"] or "1")
             brand_id = str(row["brand_id"] or "other")
-            target_url, pkg_type = _resolve_target_url(db, http, row)
-            if not target_url:
+            res, pkg_type = _probe_row(db, http, row, resolve_dns=resolve_dns)
+            if res is None:
                 summary["skipped"].append({"token": token, "reason": "unresolvable_or_stream"})
                 db.execute(
                     "UPDATE download_health SET needs_review = 0, last_reviewed_at = ?, last_runner_outcome = 'skipped_stream_or_unresolvable', updated_at = ? WHERE public_token = ? AND line = ?",
@@ -282,17 +868,27 @@ def run_health_review(
                 )
                 continue
 
-            res = probe_url_off_cf(
-                http,
-                url=target_url,
-                brand=brand_id,
-                token=token,
-                package_type=pkg_type,
-                resolve_dns=resolve_dns,
-            )
             summary["reviewed"] += 1
+            should_heal = res.outcome in ("http_404", "soft_html", "bad_magic", "small_body") or (
+                res.outcome == "http_403" and int(row.get("consecutive_failures") or 0) >= 2
+            )
 
-            if res.outcome in ("http_404", "soft_html", "bad_magic", "small_body"):
+            if should_heal:
+                if token.startswith("fw_") and _attempt_auto_heal_firmware(
+                    db,
+                    http,
+                    row=row,
+                    brand_id=brand_id,
+                    token=token,
+                    line=line,
+                    pkg_type=pkg_type,
+                    reason=res.reason,
+                    private_key_hex=private_key_hex,
+                    resolve_dns=resolve_dns,
+                    now_sec=now_sec,
+                    summary=summary,
+                ):
+                    continue
                 if token.startswith("fw_"):
                     meta_json, content_hash = _build_unavailable_metadata(row, res.reason)
                     db.execute(
@@ -407,10 +1003,22 @@ def format_digest_html(summary: dict[str, Any]) -> str:
     lines = [
         "<b>FindMyROM 下载健康度复核日报</b>",
         f"• 本轮异地复核：<b>{summary['reviewed']}</b> 项",
+        f"• 自动原地修复（重采/洗链重签）：<b>{len(summary.get('healed_in_place') or [])}</b> 项",
+        f"• 自动版本承接（抓新替旧）：<b>{len(summary.get('superseded_healed') or [])}</b> 项",
         f"• 确认死链已下架 (410)：<b>{len(summary['marked_unavailable'])}</b> 项",
         f"• 新增 CF IP 误杀豁免域名：<b>{len(summary['cf_waf_exempted'])}</b> 个",
         f"• 源站正常 (疑似地区慢速/瞬时抖动)：<b>{len(summary['verified_ok'])}</b> 项",
     ]
+    for item in (summary.get("healed_in_place") or [])[:5]:
+        lines.append(
+            f"  - [原地修复] <code>{html.escape(str(item['token']))}</code> "
+            f"{html.escape(str(item.get('brand') or ''))} {html.escape(str(item.get('device') or ''))} ({html.escape(str(item.get('method') or ''))})"
+        )
+    for item in (summary.get("superseded_healed") or [])[:5]:
+        lines.append(
+            f"  - [版本承接] <code>{html.escape(str(item['token']))}</code> → "
+            f"<code>{html.escape(str(item.get('replacement_token') or ''))}</code> ({html.escape(str(item.get('replacement_version') or ''))})"
+        )
     for item in summary["marked_unavailable"][:8]:
         lines.append(
             f"  - [下架] <code>{html.escape(str(item['token']))}</code> "
