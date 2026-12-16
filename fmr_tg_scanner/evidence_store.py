@@ -3,6 +3,7 @@ Same-Transaction Incremental Queue, and Smooth 67k Backlog Migration (v2 Section
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -442,6 +443,8 @@ class EvidenceStore(SQLiteDB):
             FROM tg_cleaning_queue q
             JOIN tg_raw_messages m ON m.post_key = q.post_key
             WHERE q.status IN ('pending', 'retry_wait') AND q.next_retry_at <= ?
+              AND q.content_revision_hash = m.content_revision_hash
+              AND q.shared_body_hash = m.shared_body_hash
             ORDER BY q.enqueued_at ASC
             LIMIT ?
             """,
@@ -733,10 +736,12 @@ class EvidenceStore(SQLiteDB):
         return sync_raw_and_queue_from_snapshot(self, snap_db_path)
 
 
-def sync_raw_and_queue_from_snapshot(store: SQLiteDB, snap_db_path: str | Path) -> dict[str, int]:
+def sync_raw_and_queue_from_snapshot(
+    store: SQLiteDB, snap_db_path: str | Path, *, newest: dict[str, float] | None = None,
+) -> dict[str, int]:
     """Merge tg_raw_messages, pending tg_cleaning_queue, and tg_search_meta profiles from a backup snapshot."""
     stats = {"raw_synced": 0, "queue_synced": 0, "profiles_synced": 0}
-    with sqlite3.connect(f"file:{Path(snap_db_path).resolve()}?mode=ro", uri=True, timeout=15.0) as db:
+    with closing(sqlite3.connect(Path(snap_db_path).resolve().as_uri()+"?mode=ro", uri=True, timeout=15.0)) as db:
         db.row_factory = sqlite3.Row
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "tg_search_meta" in tables:
@@ -758,50 +763,63 @@ def sync_raw_and_queue_from_snapshot(store: SQLiteDB, snap_db_path: str | Path) 
                     ]
                 )
                 stats["profiles_synced"] = len(meta_rows)
-        if "tg_raw_messages" in tables:
-            raw_rows = [dict(r) for r in db.execute("SELECT * FROM tg_raw_messages")]
-            if raw_rows:
-                rcols = list(raw_rows[0])
-                r_sql = (
-                    f"INSERT INTO tg_raw_messages({','.join(rcols)}) VALUES ({','.join('?' for _ in rcols)}) "
-                    "ON CONFLICT(post_key) DO UPDATE SET "
-                    + ",".join(f"{c}=excluded.{c}" for c in rcols if c != "post_key")
-                    + " WHERE tg_raw_messages.content_revision_hash != excluded.content_revision_hash"
-                )
-                store.execute_batch([(r_sql, tuple(rr[c] for c in rcols)) for rr in raw_rows])
-                obs_sql = (
-                    "UPDATE tg_raw_messages SET last_observed_at=? "
-                    "WHERE post_key=? AND content_revision_hash=? AND last_observed_at<?"
-                )
-                store.execute_batch(
-                    [
-                        (
-                            obs_sql,
-                            (
-                                rr["last_observed_at"],
-                                rr["post_key"],
-                                rr["content_revision_hash"],
-                                rr["last_observed_at"],
-                            ),
-                        )
-                        for rr in raw_rows
-                    ]
-                )
-                stats["raw_synced"] = len(raw_rows)
-        if "tg_cleaning_queue" in tables:
-            q_rows = [dict(r) for r in db.execute("SELECT * FROM tg_cleaning_queue WHERE status='pending'")]
-            if q_rows:
-                qcols = list(q_rows[0])
-                q_sql = (
-                    f"INSERT INTO tg_cleaning_queue({','.join(qcols)}) VALUES ({','.join('?' for _ in qcols)}) "
-                    "ON CONFLICT(post_key) DO UPDATE SET "
-                    "content_revision_hash=excluded.content_revision_hash,"
-                    "shared_body_hash=excluded.shared_body_hash,"
-                    "status='pending',attempts=0,next_retry_at=0,last_error=NULL,updated_at=excluded.updated_at "
-                    "WHERE tg_cleaning_queue.content_revision_hash != excluded.content_revision_hash"
-                )
-                store.execute_batch([(q_sql, tuple(qr[c] for c in qcols)) for qr in q_rows])
-                stats["queue_synced"] = len(q_rows)
+        if "tg_raw_messages" not in tables:
+            return stats
+        # Merge raw and queue together. A failed import must never leave
+        # a queue receipt referring to a different set of bytes.
+        conn = store.connection
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = db.execute("SELECT * FROM tg_raw_messages")
+            cols = [col[0] for col in rows.description]
+            allowed = {col[1] for col in conn.execute("PRAGMA table_info(tg_raw_messages)")}
+            if not set(cols) <= allowed:
+                raise ValueError("unknown snapshot columns")
+            updates = [f"{c}=excluded.{c}" for c in cols if c not in
+                       {"post_key", "first_observed_at", "content_revision_no"}]
+            updates += ["first_observed_at=min(first_observed_at,excluded.first_observed_at)",
+                        "content_revision_no=max(content_revision_no+1,excluded.content_revision_no)"]
+            insert = (f"INSERT INTO tg_raw_messages({','.join(cols)}) VALUES ({','.join('?' for _ in cols)}) "
+                      "ON CONFLICT(post_key) DO UPDATE SET " + ",".join(updates) +
+                      " WHERE tg_raw_messages.content_revision_hash != excluded.content_revision_hash"
+                      " AND excluded.last_observed_at > tg_raw_messages.last_observed_at")
+            for row in rows:
+                key, seen = row["post_key"], row["last_observed_at"]
+                if newest is not None and seen < newest[key]:
+                    continue
+                if not conn.execute(insert, tuple(row)).rowcount:
+                    conn.execute("""UPDATE tg_raw_messages SET last_observed_at=?
+                        WHERE post_key=? AND content_revision_hash=? AND last_observed_at<?""",
+                        (seen, key, row["content_revision_hash"], seen))
+                stats["raw_synced"] += 1
+            # Keep obsolete receipts for diagnosis but never give them to a
+            # model or count them as pending work, including legacy mismatches.
+            conn.execute("""UPDATE tg_cleaning_queue AS q SET status='superseded'
+                WHERE status IN ('pending','retry_wait') AND EXISTS (
+                  SELECT 1 FROM tg_raw_messages m WHERE m.post_key=q.post_key
+                  AND (m.content_revision_hash<>q.content_revision_hash OR m.shared_body_hash<>q.shared_body_hash))""")
+            if "tg_cleaning_queue" in tables:
+                queue = db.execute("""SELECT post_key,content_revision_hash,shared_body_hash,enqueued_at,updated_at
+                                      FROM tg_cleaning_queue WHERE status='pending'""")
+                for row in queue:
+                    key, rev, body, queued, updated = row
+                    count = conn.execute("""INSERT INTO tg_cleaning_queue
+                        (post_key,content_revision_hash,shared_body_hash,status,enqueued_at,updated_at)
+                        SELECT post_key,content_revision_hash,shared_body_hash,'pending',?,?
+                        FROM tg_raw_messages WHERE post_key=? AND content_revision_hash=?
+                            AND shared_body_hash=? AND process_status='pending'
+                        ON CONFLICT(post_key) DO UPDATE SET
+                            content_revision_hash=excluded.content_revision_hash,shared_body_hash=excluded.shared_body_hash,
+                            status='pending',attempts=0,next_retry_at=0,last_error=NULL,
+                            enqueued_at=excluded.enqueued_at,updated_at=excluded.updated_at
+                        WHERE tg_cleaning_queue.content_revision_hash<>excluded.content_revision_hash
+                            OR tg_cleaning_queue.shared_body_hash<>excluded.shared_body_hash
+                            OR tg_cleaning_queue.status='superseded'""", (queued,updated,key,rev,body)).rowcount
+                    stats["queue_synced"] += count
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return stats
 
 

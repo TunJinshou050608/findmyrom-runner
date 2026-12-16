@@ -101,13 +101,17 @@ def enqueue_publish_operation(
         if ledger_rows and ledger_rows[0]["status"] == "withdrawn":
             return {"enqueued": False, "reason": "already_withdrawn", "resource_key": resource_key}
 
-    store.execute(
+    result = store.execute(
         """
         INSERT INTO tg_publish_outbox (
             resource_key, revision_id, op_type, public_token,
             device_codename, payload_json, status, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-        ON CONFLICT(resource_key, revision_id, op_type) DO NOTHING
+        ON CONFLICT(resource_key, revision_id, op_type) DO UPDATE SET
+            public_token=excluded.public_token, device_codename=excluded.device_codename,
+            payload_json=excluded.payload_json, created_at=excluded.created_at,
+            status='pending', committed_at=NULL
+        WHERE tg_publish_outbox.status='superseded'
         """,
         (
             resource_key,
@@ -119,6 +123,8 @@ def enqueue_publish_operation(
             now_ts,
         ),
     )
+    if not result["changes"]:
+        return {"enqueued": False, "reason": "duplicate_operation", "resource_key": resource_key}
     return {
         "enqueued": True,
         "op_type": op,
@@ -270,6 +276,23 @@ def publish_explicit_outbox(
 
         if op_type in ("ADD", "UPDATE"):
             pkg = data["package"]
+            # A newer observation can arrive after cleaning but before the
+            # daily publisher. Check only the v2 content-bound revision format.
+            if re.fullmatch(r"[0-9a-f]{16}-" + re.escape(code), rev_id):
+                channel = str(pkg.get("channel_username") or "").strip().lower().lstrip("@")
+                post_key = f"{channel}|{pkg.get('msg_id')}"
+                current = store.query(
+                    "SELECT content_revision_hash,tg_post_url FROM tg_raw_messages WHERE post_key=?",
+                    (post_key,),
+                )
+                if (not current or current[0]["content_revision_hash"][:16] != rev_id[:16]
+                        or current[0]["tg_post_url"] != pkg.get("tg_post_url")):
+                    store.execute(
+                        "UPDATE tg_publish_outbox SET status='superseded' WHERE id=? AND status='pending'",
+                        (op_id,),
+                    )
+                    skipped += 1
+                    continue
             if code not in known_devices or quality_errors(pkg, True):
                 store.execute(
                     "UPDATE tg_publish_outbox SET status='skipped_ineligible', committed_at=? WHERE id=?",

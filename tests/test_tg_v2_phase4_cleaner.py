@@ -876,3 +876,93 @@ def test_v1_reconcile_syncs_d1_audits_v1_without_llm_and_routes_uncleaned(tmp_pa
     rem = store.fetch_backlog_batch(limit=10)
     assert [r["post_key"] for r in rem] == ["pocof5dev|4"]
     store.close()
+
+
+@pytest.mark.parametrize('order',[(0,1),(1,0)])
+def test_conflicting_workers_do_not_replay_an_older_edit(tmp_path,order):
+    from fmr_tg_scanner.v2_cleaner import sync_workers_to_clean
+    clean=tmp_path/'clean/search-v3/search.sqlite'
+    clean.parent.mkdir(parents=True)
+    store=EvidenceStore(clean)
+    messages=[_base_msg('mixromhub',500,'crDroid 10.'+str(i)+' Unofficial | POCO F3 (alioth)') for i in range(2)]
+    for i in order:
+        path=tmp_path/f'workers/{order.index(i)}/search-v3/search.sqlite'
+        path.parent.mkdir(parents=True)
+        shard=EvidenceStore(path)
+        shard.ingest_message(messages[i],now=100+i)
+        shard.close()
+    sync_workers_to_clean(tmp_path,workers=2)
+    assert store.fetch_due_cleaning_batch(now=110)[0]['raw_text']==messages[1]['text']
+    store.mark_cleaning_retry('mixromhub|500','retry',now=111)
+    sync_workers_to_clean(tmp_path,workers=2)
+    assert not store.fetch_due_cleaning_batch(now=112)
+    store.mark_cleaning_result('mixromhub|500',process_status='published_outbox',process_reason='done',now=115)
+    sync_workers_to_clean(tmp_path,workers=2)
+    assert not store.fetch_due_cleaning_batch(now=2000)
+    assert store.query('select process_status from tg_raw_messages')[0]['process_status']=='published_outbox'
+    store.close()
+
+
+def test_filtered_revision_retires_stale_ticket_and_can_return(tmp_path):
+    path=tmp_path/'worker.sqlite'
+    clean=EvidenceStore(tmp_path/'clean.sqlite')
+    worker=EvidenceStore(path)
+    msg=_base_msg('mixromhub',500,'crDroid 10.6 Unofficial | POCO F3 (alioth)')
+    worker.ingest_message(msg,now=100)
+    clean.sync_raw_and_queue_from_snapshot(path)
+    assert len(clean.fetch_due_cleaning_batch(now=101))==1
+    worker.ingest_message(dict(msg,text='hi'),now=102)
+    clean.sync_raw_and_queue_from_snapshot(path)
+    assert not clean.fetch_due_cleaning_batch(now=103)
+    assert not clean.query("select 1 from tg_cleaning_queue where status='pending'")
+    worker.ingest_message(msg,now=104)
+    clean.sync_raw_and_queue_from_snapshot(path)
+    assert len(clean.fetch_due_cleaning_batch(now=105))==1
+    worker.close()
+    clean.close()
+
+
+def test_due_queue_does_not_pair_old_hash_with_new_text(tmp_path):
+    store=EvidenceStore(tmp_path/'clean.sqlite')
+    msg=_base_msg('mixromhub',500,'crDroid 10.6 Unofficial | POCO F3 (alioth)')
+    store.ingest_message(msg,now=100)
+    store.execute("update tg_cleaning_queue set content_revision_hash='obsolete'")
+    assert not store.fetch_due_cleaning_batch(now=101)
+    store.close()
+
+
+def test_snapshot_queue_failure_rolls_back_raw_revision(tmp_path):
+    import sqlite3
+    clean=EvidenceStore(tmp_path/'clean.sqlite')
+    worker=EvidenceStore(tmp_path/'worker.sqlite')
+    msg=_base_msg('mixromhub',500,'crDroid 10.6 Unofficial | POCO F3 (alioth)')
+    clean.ingest_message(msg,now=100)
+    worker.ingest_message(dict(msg,text=msg['text']+' updated'),now=110)
+    worker.close()
+    clean.execute("""CREATE TRIGGER stop_queue BEFORE INSERT ON tg_cleaning_queue
+                     BEGIN SELECT raise(ABORT,'test rollback'); END""")
+    with pytest.raises(sqlite3.IntegrityError,match='test rollback'):
+        clean.sync_raw_and_queue_from_snapshot(tmp_path/'worker.sqlite')
+    assert clean.fetch_due_cleaning_batch(now=120)[0]['raw_text']==msg['text']
+    clean.close()
+
+
+def test_same_content_in_newest_shard_preserves_decision_across_intermediate_edit(tmp_path):
+    from fmr_tg_scanner.v2_cleaner import sync_workers_to_clean
+    path=tmp_path/'clean/search-v3/search.sqlite'
+    path.parent.mkdir(parents=True)
+    store=EvidenceStore(path)
+    msg=_base_msg('mixromhub',500,'crDroid 10.6 Unofficial | POCO F3 (alioth)')
+    store.ingest_message(msg,now=100)
+    store.mark_cleaning_result('mixromhub|500',process_status='published_outbox',process_reason='done',now=101)
+    for i in range(2):
+        path=tmp_path/f'workers/{i}/search-v3/search.sqlite'
+        path.parent.mkdir(parents=True)
+        shard=EvidenceStore(path)
+        shard.ingest_message(msg if i else dict(msg,text=msg['text']+' old'),now=110+i)
+        shard.close()
+    sync_workers_to_clean(tmp_path,workers=2)
+    assert not store.fetch_due_cleaning_batch(now=120)
+    assert store.query('select last_observed_at,process_status from tg_raw_messages')==[
+        dict(last_observed_at=111,process_status='published_outbox')]
+    store.close()

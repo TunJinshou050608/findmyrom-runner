@@ -98,3 +98,40 @@ def test_explicit_add_update_withdraw_preserves_unrelated_rows(tmp_path):
     finally:
         store.close()
         db.close()
+
+
+def test_duplicate_receipt_is_not_reported_as_new(tmp_path):
+    store=EvidenceStore(tmp_path/'ev.sqlite')
+    item=_make_item(22)
+    url=item['package']['tg_post_url']
+    args=dict(resource_key=compute_resource_key('alioth',url),revision_id='rev-1',
+              device_codename='alioth',tg_post_url=url,item=item,op_type='ADD')
+    assert enqueue_publish_operation(store,**args)['enqueued']
+    duplicate=enqueue_publish_operation(store,**args)
+    assert not duplicate['enqueued'] and duplicate['reason']=='duplicate_operation'
+    assert len(store.query('SELECT id FROM tg_publish_outbox'))==1
+    store.close()
+
+
+def test_changed_source_cannot_publish_stale_queued_package(tmp_path):
+    db=D1Client(local_sqlite_path=str(tmp_path/'d1.sqlite'))
+    db.execute_script((Path(__file__).parents[1]/'schema.sql').read_text())
+    ensure_schema(db,allow_migration=True)
+    db.execute("INSERT INTO brands(id,name,bl_unlock_status) VALUES ('xiaomi','Xiaomi','easy')")
+    db.execute("INSERT INTO devices(codename,brand_id,marketing_name) VALUES ('alioth','xiaomi','POCO F3')")
+    key,_=generate_keypair()
+    store=EvidenceStore(tmp_path/'ev.sqlite')
+    item=_make_item(23)
+    url=item['package']['tg_post_url']
+    msg=dict(channel_username='testupdates',msg_id=23,text='LineageOS Unofficial ROM Android 15')
+    rev=store.ingest_message(msg,now=100)['content_revision_hash'][:16]+'-alioth'
+    args=dict(resource_key=compute_resource_key('alioth',url),revision_id=rev,
+              device_codename='alioth',tg_post_url=url,item=item,op_type='ADD')
+    assert enqueue_publish_operation(store,**args)['enqueued']
+    store.ingest_message(dict(msg,text='new edition Android 16 ROM'),now=101)
+    assert publish_explicit_outbox(store,db,key)['skipped']==1
+    assert not db.query('SELECT public_token FROM custom_resources')
+    store.ingest_message(msg,now=102)
+    assert enqueue_publish_operation(store,**args)['enqueued']
+    assert publish_explicit_outbox(store,db,key)['added']==1
+    store.close()

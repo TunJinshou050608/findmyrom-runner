@@ -7,6 +7,8 @@ Consumes incremental messages from 103 SQLite `tg_cleaning_queue` (and optional 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 import json
@@ -65,12 +67,22 @@ def sync_workers_to_clean(root: Path, *, workers: int = WORKERS) -> dict[str, in
     total_profiles = 0
     store = EvidenceStore(clean_db)
     try:
+        snapshots = []
+        newest: dict[str, float] = {}
         for idx, src in enumerate(sources):
             if not src.is_file():
                 continue
             snap = snapshots_dir / f"v2-{idx}.sqlite"
             backup(src, snap)
-            merged = store.sync_raw_and_queue_from_snapshot(snap)
+            snapshots.append(snap)
+            # Resolve conflicting edits before touching processed rows. A
+            # transient older edit would otherwise reset retry or done state.
+            with closing(sqlite3.connect(snap.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tg_raw_messages'").fetchone():
+                    for key, seen in db.execute("SELECT post_key,last_observed_at FROM tg_raw_messages"):
+                        newest[key] = max(newest.get(key, seen), seen)
+        for snap in snapshots:
+            merged = sync_raw_and_queue_from_snapshot(store, snap, newest=newest)
             total_raw += merged["raw_synced"]
             total_queue += merged["queue_synced"]
             total_profiles += merged.get("profiles_synced", 0)
