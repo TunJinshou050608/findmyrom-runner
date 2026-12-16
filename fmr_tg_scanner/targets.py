@@ -1,4 +1,5 @@
 """Read existing local catalogue metadata without D1 queries or firmware access."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,26 @@ def _resolve_v4_staging_dir(root: Path, explicit_directory: str | Path | None) -
     return None
 
 
-def read_catalogue(directory=None):
+def _public_google_names(staging: Path, snapshot: dict, names: dict[str, list[str]]) -> None:
+    """Keep search checkpoint keys intact. Only resolve ledger-confirmed publication identities."""
+    ledger = staging / 'publisher_ledger.sqlite'
+    if not ledger.is_file():
+        return
+    with closing(sqlite3.connect(ledger.resolve().as_uri()+'?mode=ro', uri=True, timeout=15)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_devices'").fetchone():
+            return
+        published = {r[0] for r in db.execute("SELECT codename FROM ledger_devices")}
+    for code, info in snapshot['devices'].items():
+        if info.get('brand_id') != 'google' or code.startswith('google-') or code in published:
+            continue
+        # Preserve underscores, e.g. flounder_lte. Do not guess a mapping
+        # from a marketing name or overwrite an existing snapshot key.
+        key = 'google-' + code
+        if key in published and key not in names and IDENTITY.fullmatch(key):
+            names[key] = list(dict.fromkeys([code, *names.pop(code)]))
+
+
+def read_catalogue(directory=None, *, for_publication=False):
     root = Path(directory or os.environ.get('FMR_CATALOGUE_STATE_DIR', '/var/lib/findmyrom/catalogue-v3'))
     v4_dir = _resolve_v4_staging_dir(root, directory)
     if v4_dir is not None:
@@ -41,6 +61,8 @@ def read_catalogue(directory=None):
         snapshot, meta = refresh_or_load_snapshot(v4_dir, snapshot_path=snapshot_target)
         names, sources = snapshot_to_catalogue_names(snapshot)
         if names:
+            if for_publication:
+                _public_google_names(v4_dir, snapshot, names)
             for item in sources:
                 item['snapshot_age_seconds'] = meta['snapshot_age_seconds']
                 if meta.get('fallback_used'):

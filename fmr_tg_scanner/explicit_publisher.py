@@ -294,9 +294,10 @@ def publish_explicit_outbox(
                     skipped += 1
                     continue
             if code not in known_devices or quality_errors(pkg, True):
+                reason = 'skipped_unknown_device' if code not in known_devices else 'skipped_ineligible'
                 store.execute(
-                    "UPDATE tg_publish_outbox SET status='skipped_ineligible', committed_at=? WHERE id=?",
-                    (now_ts, op_id),
+                    "UPDATE tg_publish_outbox SET status=?, committed_at=? WHERE id=?",
+                    (reason, now_ts, op_id),
                 )
                 skipped += 1
                 continue

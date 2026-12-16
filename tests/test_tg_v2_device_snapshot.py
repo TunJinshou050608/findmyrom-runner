@@ -118,3 +118,35 @@ def test_build_snapshot_rejects_missing_representative_device(tmp_path):
     _seed_collector_db(staging / "collectors" / "xiaomi.sqlite", [("alioth", "xiaomi", "POCO F3", [], 100)])
     with pytest.raises(RuntimeError, match="missing representative"):
         build_snapshot_from_staging(staging, representative_codenames=("alioth", "marble"))
+
+
+@pytest.mark.parametrize('published,expected',[
+    (['google-panther'],'google-panther'),
+    (['panther','google-panther'],'panther'),
+    (['google-other'],'panther'),
+])
+def test_cleaner_uses_confirmed_public_codes_without_changing_fetch_checkpoints(tmp_path,published,expected):
+    from fmr_tg_scanner.attributed_extractor import DeviceLookupIndex, resolve_target_devices
+    staging=tmp_path/'staging-v4'
+    _seed_collector_db(staging/'collectors/google.sqlite',[('panther','google','Pixel 7',['GVU6C'],80)])
+    _seed_ledger_db(staging/'publisher_ledger.sqlite',[('google','Google')],published)
+    original,_=read_catalogue(staging)
+    assert set(original)=={'panther'}
+    names,_=read_catalogue(staging,for_publication=True)
+    assert set(names)=={expected}
+    lookup=DeviceLookupIndex(names)
+    assert lookup.resolve_codename('panther')==expected
+    assert lookup.resolve_marketing('Pixel 7')==expected
+    assert not resolve_target_devices(['panther'],[],[expected],[],lookup)['resolved_codenames']
+    assert read_catalogue(staging)[0]==original
+
+
+def test_cleaner_keeps_brand_collisions_and_underscores_distinct(tmp_path):
+    staging=tmp_path/'staging-v4'
+    _seed_collector_db(staging/'collectors/google.sqlite',[
+        ('flounder_lte','google','Nexus 9 LTE',[],80),('google-lynx','google','Pixel 7a',[],80)])
+    _seed_collector_db(staging/'collectors/xiaomi.sqlite',[('marble','xiaomi','POCO F5',[],90)])
+    _seed_ledger_db(staging/'publisher_ledger.sqlite',[('google','Google')],
+                    ['google-flounder_lte','google-google-lynx','google-marble'])
+    names,_=read_catalogue(staging,for_publication=True)
+    assert set(names)=={'google-flounder_lte','google-lynx','marble'}

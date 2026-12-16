@@ -135,3 +135,19 @@ def test_changed_source_cannot_publish_stale_queued_package(tmp_path):
     assert enqueue_publish_operation(store,**args)['enqueued']
     assert publish_explicit_outbox(store,db,key)['added']==1
     store.close()
+
+
+def test_missing_device_is_reported_separately_from_quality_rejection(tmp_path):
+    db=D1Client(local_sqlite_path=str(tmp_path/'d1.sqlite'))
+    db.execute_script((Path(__file__).parents[1]/'schema.sql').read_text())
+    ensure_schema(db,allow_migration=True)
+    key,_=generate_keypair()
+    store=EvidenceStore(tmp_path/'ev.sqlite')
+    item=_make_item(24)
+    url=item['package']['tg_post_url']
+    enqueue_publish_operation(store,resource_key=compute_resource_key('alioth',url),revision_id='rev-1',
+                              device_codename='alioth',tg_post_url=url,item=item,op_type='ADD')
+    assert publish_explicit_outbox(store,db,key)['skipped']==1
+    assert store.query('SELECT status FROM tg_publish_outbox')==[{'status':'skipped_unknown_device'}]
+    assert not db.query('SELECT public_token FROM custom_resources')
+    store.close()

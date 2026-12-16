@@ -145,7 +145,7 @@ def clean_v2_once(
 
     if catalogue_names is None:
         cat_dir = Path(catalogue_dir) if catalogue_dir is not None else None
-        names, cat_sources = read_catalogue(cat_dir)
+        names, cat_sources = read_catalogue(cat_dir, for_publication=True)
     else:
         names = catalogue_names
         cat_sources = [{"file": "injected", "devices_read": len(names)}]
