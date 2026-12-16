@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from fmr_core.traffic import BUDGETS, _limit, ledger_pin, interface_usage
+from fmr_core.traffic import BUDGETS, _limit, ledger_pin, interface_usage, ledger_turn
 
 EPOCH = date(1970, 1, 1)
 FIELDS = ("requests", "upload_bytes", "download_bytes", "not_modified")
@@ -128,7 +128,8 @@ def inspect(mode: str, directory: Path | None = None, day: date | None = None):
                     if alternate.is_file() and not alternate.samefile(path):
                         errors.append("separate_ledger:"+var)
         report["configuration_fingerprint"] = ledger_pin(path,budgets)
-        rows = _read(path,(day-EPOCH).days,(today-EPOCH).days)
+        with ledger_turn(root, read_only=True):
+            rows = _read(path,(day-EPOCH).days,(today-EPOCH).days)
     except ValueError as exc:
         errors.append(str(exc) if str(exc) in {"wal_not_supported","invalid_or_wal_ledger",
                       "invalid_schema","unexpected_ledger_day","invalid_traffic_row"} else "invalid_config")

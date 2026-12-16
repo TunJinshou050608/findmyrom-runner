@@ -119,13 +119,13 @@ class _AsyncMeteredBody(httpx.AsyncByteStream):
 
 
 @contextmanager
-def _writer_turn(directory: Path):
+def ledger_turn(directory: Path, *, read_only: bool = False):
     # One local ledger per directory. Avoid SQLite busy-loop starvation
     # under concurrent chunk writers. Never open a second fd on the database
     # itself (closing it can release the process's POSIX byte-range locks).
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -165,11 +165,14 @@ class TrafficMeter:
             root.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
         try:
-            if self.pin is not None:
-                _check_pin(self.path, self.pin)
-                self.db.execute("SELECT day,vendor,task,requests,upload_bytes,download_bytes,not_modified FROM traffic LIMIT 0")
-                return
-            self.db.execute(TRAFFIC_SCHEMA)
+            # Readers must enter between writes too. SQLite busy timeouts alone
+            # can expire when many chunk writers continually reacquire the lock.
+            with ledger_turn(root, read_only=self.pin is not None):
+                if self.pin is not None:
+                    _check_pin(self.path, self.pin)
+                    self.db.execute("SELECT day,vendor,task,requests,upload_bytes,download_bytes,not_modified FROM traffic LIMIT 0")
+                    return
+                self.db.execute(TRAFFIC_SCHEMA)
         except BaseException:
             self.db.close()
             raise
@@ -211,7 +214,7 @@ class TrafficMeter:
     def _charge(self, task: str, *, request: bool, up: int, down: int, cached: bool) -> None:
         # Serialize read/charge decisions across threads AND independent collect processes.
         # Bill all chunks already received, including the chunk that crossed the limit.
-        with self.lock, _writer_turn(self.path.parent):
+        with self.lock, ledger_turn(self.path.parent):
             if request and self.pin is not None:
                 try:
                     _check_pin(self.path, self.pin)

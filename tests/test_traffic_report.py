@@ -121,3 +121,27 @@ def test_detect_future_and_invalid_counters(ledger):
         assert "invalid_traffic_row" in tr.inspect("preflight")["errors"]
     finally:
         db.close()
+
+
+def test_readers_wait_out_writer_before_opening_sqlite(ledger, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from fmr_core.traffic import ledger_turn
+    pin = tr.inspect('preflight')['configuration_fingerprint']
+    monkeypatch.setenv('FMR_TRAFFIC_PIN', pin)
+    started = [Event(), Event()]
+    def init():
+        started[0].set()
+        with TrafficMeter(ledger.parent, '@tg:fetch-1'):
+            return True
+    def report():
+        started[1].set()
+        return tr.inspect('preflight')['configuration_fingerprint']
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with ledger_turn(ledger.parent):
+            opened = pool.submit(init)
+            inspected = pool.submit(report)
+            assert all(e.wait(2) for e in started)
+            assert not opened.done() and not inspected.done()
+        assert opened.result(timeout=5)
+        assert inspected.result(timeout=5) == pin
