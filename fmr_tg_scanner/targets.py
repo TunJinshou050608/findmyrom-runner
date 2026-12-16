@@ -10,6 +10,7 @@ from fmr_ingest_stock.device_identity import clean_model_name, marketing_name
 from fmr_ingest_stock.oem_sources import canonical_code
 from .device_snapshot import (
     SNAPSHOT_FILENAME,
+    _extract_aliases,
     refresh_or_load_snapshot,
     snapshot_to_catalogue_names,
 )
@@ -32,6 +33,26 @@ def _resolve_v4_staging_dir(root: Path, explicit_directory: str | Path | None) -
     if default_v4.is_dir() and ((default_v4 / 'collectors').is_dir() or (default_v4 / SNAPSHOT_FILENAME).is_file()):
         return default_v4
     return None
+
+
+# Cross-brand identifiers verified against production devices.model_numbers_json.
+# Keep the complete collector model tuple as a guard against variant expansion.
+_REVIEWED_MODELS = {
+    ('oppo', 'oppo-rmx1941', 'realme C2', ('RMX1941',)): ('realme', 'realme-realme-c2'),
+}
+
+
+def _reviewed_names(snapshot: dict, names: dict[str, list[str]]) -> None:
+    for code, info in snapshot['devices'].items():
+        label = info.get('marketing_name')
+        models = tuple(info.get('model_numbers') or [])
+        review = _REVIEWED_MODELS.get((info.get('brand_id'), code, label, models))
+        if review is None:
+            continue
+        brand, public = review
+        if public not in names:
+            names[public] = _extract_aliases(public, brand, label, list(models))
+            del names[code]
 
 
 def _public_google_names(staging: Path, snapshot: dict, names: dict[str, list[str]]) -> None:
@@ -63,6 +84,7 @@ def read_catalogue(directory=None, *, for_publication=False):
         if names:
             if for_publication:
                 _public_google_names(v4_dir, snapshot, names)
+                _reviewed_names(snapshot, names)
             for item in sources:
                 item['snapshot_age_seconds'] = meta['snapshot_age_seconds']
                 if meta.get('fallback_used'):

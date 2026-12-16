@@ -150,3 +150,36 @@ def test_cleaner_keeps_brand_collisions_and_underscores_distinct(tmp_path):
                     ['google-flounder_lte','google-google-lynx','google-marble'])
     names,_=read_catalogue(staging,for_publication=True)
     assert set(names)=={'google-flounder_lte','google-lynx','marble'}
+
+
+def test_short_alias_never_adds_unrelated_brand_to_a_release():
+    from fmr_tg_scanner.attributed_extractor import DeviceLookupIndex, resolve_target_devices
+    lookup=DeviceLookupIndex({'tecno-y3':['TECNO Y3','Y3'],'onc':['Redmi Y3','Redmi 7'],'onclite':['Redmi 7']})
+    for tag in ('Y3','y3','#y3'):
+        result=resolve_target_devices(['onc','onclite',tag],[tag,'Redmi Y3'],[],[],lookup)
+        assert result['resolved_codenames']==['onc','onclite']
+        assert not resolve_target_devices([tag],[],[],[],lookup)['resolved_codenames']
+    assert lookup.resolve_marketing('TECNO Y3')=='tecno-y3'
+    assert lookup.resolve_codename('tecno-y3')=='tecno-y3'
+
+
+def test_public_model_alias_is_exact_and_preserves_sibling_variants(tmp_path):
+    from fmr_tg_scanner.attributed_extractor import DeviceLookupIndex
+    staging=tmp_path/'staging-v4'
+    _seed_collector_db(staging/'collectors/oppo.sqlite',[
+        ('oppo-rmx1941','oppo','realme C2',['RMX1941'],80),
+        ('oppo-rmx1942','oppo','realme C2',['RMX1942'],80)])
+    names,_=read_catalogue(staging,for_publication=True)
+    lookup=DeviceLookupIndex(names)
+    assert lookup.resolve_marketing('RMX1941')=='realme-realme-c2'
+    assert lookup.resolve_marketing('RMX1942')=='oppo-rmx1942'
+    assert lookup.resolve_marketing('realme C2') is None
+    assert 'realme-c2' in names['realme-realme-c2']
+    assert 'oppo-rmx1941' in read_catalogue(staging)[0]
+
+
+@pytest.mark.parametrize('name,models',[('Other',['RMX1941']),('realme C2',['RMX1941','RMX1942'])])
+def test_changed_model_evidence_cannot_reuse_reviewed_identity(tmp_path,name,models):
+    staging=tmp_path/'staging-v4'
+    _seed_collector_db(staging/'collectors/oppo.sqlite',[('oppo-rmx1941','oppo',name,models,80)])
+    assert set(read_catalogue(staging,for_publication=True)[0])=={'oppo-rmx1941'}

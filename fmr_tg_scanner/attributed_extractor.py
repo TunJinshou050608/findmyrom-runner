@@ -353,6 +353,10 @@ class DeviceLookupIndex:
             return None
         if cleaned in self.codename_exact:
             return self.codename_exact[cleaned]
+        # A two-character suffix (e.g. Y3) is shared across unrelated
+        # product lines. Require the full label or a confirmed identifier.
+        if len(_alnum(cleaned)) < 3:
+            return None
         hits = self.suffix_to_codes.get(cleaned)
         if hits and len(hits) == 1:
             return next(iter(hits))
@@ -365,6 +369,8 @@ class DeviceLookupIndex:
         direct = self.codename_exact.get(cleaned.lower())
         if direct:
             return direct
+        if len(_alnum(cleaned)) < 3:
+            return None
         norm_hits = self.alias_norm_to_codes.get(_norm_ws(cleaned))
         if norm_hits and len(norm_hits) == 1:
             return next(iter(norm_hits))
