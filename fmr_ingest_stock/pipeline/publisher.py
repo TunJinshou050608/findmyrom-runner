@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 import hashlib
+from itertools import permutations
 import json
 from pathlib import Path
 import re
@@ -138,6 +139,37 @@ def _should_stop_for_utc_rollover(
 
 _SONY_BUNDLE_PREFIX = "https://findmyrom.com/sony/bundles/"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _stable_sony_spec(spec: PublishSpecV1, previous: str | None) -> PublishSpecV1:
+    """Preserve the signed delivery URL when ESS only reordered components."""
+    rel = spec.release
+    if rel.package_type != "sony_bundle" or rel.delivery_mode != "r2_bundle":
+        return spec
+    from fmr_ingest_stock.sony_source import manifest_digest, validate_manifest
+
+    manifest = rel.resolver_meta
+    if not isinstance(manifest, Mapping) or "files" not in manifest:
+        return spec
+    validate_manifest(manifest)
+    current = manifest_digest(manifest)
+    if rel.fast_cdn_url != _SONY_BUNDLE_PREFIX + current or rel.original_official_url != rel.fast_cdn_url:
+        raise ValueError("Sony delivery URL does not match manifest")
+    if current == previous:
+        return spec
+    files = sorted(manifest["files"], key=lambda f: f["name"])
+    stable = dict(manifest, files=files)
+    # Historical ESS bundles have 2-4 files. Cap recovery at 24 hashes.
+    # Retain a legacy order only with an exact SHA-256 match, including all chunks.
+    if previous and len(files) <= 4:
+        for order in permutations(files):
+            candidate = dict(manifest, files=list(order))
+            if manifest_digest(candidate) == previous:
+                stable = candidate
+                break
+    url = _SONY_BUNDLE_PREFIX + manifest_digest(stable)
+    return replace(spec, release=replace(rel, resolver_meta=stable,
+                                       original_official_url=url, fast_cdn_url=url))
 
 
 def _compute_delivery_sha256(spec: PublishSpecV1) -> str | None:
@@ -978,6 +1010,7 @@ def _execute_publisher_locked(
                 while cur_spec_idx < len(cursor.specs) and len(batch_dirty_map) < batch_size:
                     spec = cursor.specs[cur_spec_idx]
                     prior = ledger_map.get(spec.identity_key)
+                    spec = _stable_sony_spec(spec, prior.get("delivery_sha256") if prior else None)
                     delivery_hash = _compute_delivery_sha256(spec)
                     if (
                         prior is not None

@@ -458,7 +458,7 @@ class SonyAdapter(VendorAdapter):
             "cdf": cust_id,
             "version": sw_version,
             "service": service_url,
-            "files": files,
+            "files": sorted(files, key=lambda f: f["name"]),
         }
         try:
             total_bytes = validate_manifest(manifest)

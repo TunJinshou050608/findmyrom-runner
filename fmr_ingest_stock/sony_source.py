@@ -151,7 +151,7 @@ def releases(device, http):
                 'cdf': cust['id'],
                 'version': service['version'],
                 'service': service['url'],
-                'files': files,
+                'files': sorted(files, key=lambda f: f['name']),
             }
             total = validate_manifest(manifest)
             key = manifest_digest(manifest)

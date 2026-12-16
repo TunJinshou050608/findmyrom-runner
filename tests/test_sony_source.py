@@ -189,3 +189,29 @@ def test_official_ess_releases_and_subdomain_https_upgrade():
             'https://edge.swup.sony.net/content1',
         ]
         assert rows[0]['download_url'] == 'https://findmyrom.com/sony/bundles/' + manifest_digest(rows[0]['bundle'])
+
+
+def test_stable_sony_delivery_preserves_legacy_order_and_detects_real_changes():
+    from dataclasses import replace
+    from fmr_ingest_stock.pipeline.publisher import _stable_sony_spec
+    from fmr_core.publish_spec import DeviceSpec, ReleaseSpec, PublishSpecV1
+
+    def make(m):
+        url = "https://findmyrom.com/sony/bundles/" + manifest_digest(m)
+        return PublishSpecV1(
+            device=DeviceSpec(brand_id="sony", codename="xq-test", marketing_name="Test"),
+            release=ReleaseSpec(device_codename="xq-test", model_code="XQ-TEST", region_code="HK",
+                                version_str="1.0", android_version="14", package_type="sony_bundle",
+                                original_official_url=url, fast_cdn_url=url, delivery_mode="r2_bundle",
+                                verification_status="VERIFIED_R2_BUNDLE", resolver_meta=m))
+
+    old = manifest()
+    old["files"].append(component("a.zip", 4, [chunk(0, 4)]))
+    fresh = dict(old, files=list(reversed(old["files"])))
+    assert _stable_sony_spec(make(old), None) == make(fresh)
+    assert _stable_sony_spec(make(fresh), manifest_digest(old)) == make(old)
+    changed = dict(fresh, version="1.1")
+    assert _stable_sony_spec(make(changed), manifest_digest(old)) == make(changed)
+    with pytest.raises(ValueError, match="does not match"):
+        spec = make(old)
+        _stable_sony_spec(replace(spec, release=replace(spec.release, resolver_meta=changed)), None)
