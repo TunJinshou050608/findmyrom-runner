@@ -4,7 +4,9 @@ import sqlite3
 
 class SQLiteDB:
     def __init__(self,path):
-        self.connection=sqlite3.connect(str(path),isolation_level=None)
+        # During the local cleaner's consistent backup the live frontier
+        # may be read-locked for longer than sqlite3's five-second default.
+        self.connection=sqlite3.connect(str(path),isolation_level=None,timeout=90)
         self.connection.row_factory=sqlite3.Row
         self.connection.execute('PRAGMA foreign_keys=ON')
     def query(self,sql,params=()):return [dict(row) for row in self.connection.execute(sql,params)]

@@ -33,7 +33,7 @@ def _read(path: Path, day: int, today: int):
         header = fh.read(20)
         if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
             raise ValueError("invalid_or_wal_ledger")
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=3)) as db:
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=30)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")

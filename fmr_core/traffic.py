@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -117,6 +118,19 @@ class _AsyncMeteredBody(httpx.AsyncByteStream):
         await self.source.aclose()
 
 
+@contextmanager
+def _writer_turn(directory: Path):
+    # One local ledger per directory. Avoid SQLite busy-loop starvation
+    # under concurrent chunk writers. Never open a second fd on the database
+    # itself (closing it can release the process's POSIX byte-range locks).
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 class TrafficMeter:
     def __init__(self, root: Path, vendor: str, clock: Callable[[], float] = time.time):
         self.vendor = vendor
@@ -174,7 +188,7 @@ class TrafficMeter:
                 down: int = 0, cached: bool = False) -> None:
         try:
             self._charge(task, request=request, up=up, down=down, cached=cached)
-        except (sqlite3.Error, OverflowError) as exc:
+        except (sqlite3.Error, OverflowError, OSError) as exc:
             self.stopped = True
             raise TrafficLimit("traffic accounting unavailable") from exc
 
@@ -197,7 +211,7 @@ class TrafficMeter:
     def _charge(self, task: str, *, request: bool, up: int, down: int, cached: bool) -> None:
         # Serialize read/charge decisions across threads AND independent collect processes.
         # Bill all chunks already received, including the chunk that crossed the limit.
-        with self.lock:
+        with self.lock, _writer_turn(self.path.parent):
             if request and self.pin is not None:
                 try:
                     _check_pin(self.path, self.pin)

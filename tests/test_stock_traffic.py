@@ -104,3 +104,15 @@ def test_cli_denies_before_network_without_retry(tmp_path,monkeypatch,capsys):
     assert cli.main(["collect","--vendor","google","--state-dir",str(tmp_path)])==3
     out=capsys.readouterr()
     assert 'traffic_stopped' in out.out and 'stock_traffic_stop' in out.err
+
+
+def test_concurrent_short_chunks_are_all_charged(tmp_path):
+    def download(i):
+        with StockTraffic(tmp_path, f"shard{i}", lambda: 1) as meter:
+            for _ in range(30):
+                meter._record("metadata", down=17)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(download, range(8)))
+    with sqlite3.connect(tmp_path / "stock_traffic.sqlite") as db:
+        assert db.execute("SELECT SUM(download_bytes) FROM traffic").fetchone() == (8*30*17,)
