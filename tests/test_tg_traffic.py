@@ -29,7 +29,7 @@ def _process_upload(args):
     root, name = args
     with TrafficMeter(Path(root), name) as meter:
         try:
-            meter._record("test", request=True, up=10)
+            meter._record("metadata", request=True, up=10)
             return 1
         except TrafficLimit:
             return 0
@@ -62,7 +62,7 @@ def test_daily_rollover_and_family_isolation(tmp_path,monkeypatch):
     now = 86399
     def upload(name, size):
         with TrafficMeter(tmp_path, name, lambda: now) as m:
-            m._record("test", request=True, up=size)
+            m._record("metadata", request=True, up=size)
     upload("@tg:fetch-0", 8)
     with pytest.raises(TrafficLimit):
         upload("@tg:fetch-0", 1)

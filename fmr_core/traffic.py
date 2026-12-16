@@ -7,6 +7,7 @@ import hashlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -35,6 +36,21 @@ CREATE TABLE IF NOT EXISTS traffic (
     requests INTEGER, upload_bytes INTEGER, download_bytes INTEGER, not_modified INTEGER,
     PRIMARY KEY(day,vendor,task))
 """
+
+
+# The reporter checks all owners before any job can start. Reject unsupported
+# dimensions before attaching a client hook or writing to the shared ledger.
+TRAFFIC_TASKS = frozenset({
+    "metadata", "range", "combined", "search", "directory", "fetch_llm", "clean_llm", "dispatch",
+})
+
+
+def valid_owner(name: str) -> bool:
+    return isinstance(name, str) and re.fullmatch(r"@tg:(?:fetch-[0-3]|clean)|[a-z0-9_-]{1,32}", name) is not None
+
+
+def valid_task(task: str) -> bool:
+    return isinstance(task, str) and task in TRAFFIC_TASKS
 
 
 BUDGETS = {
@@ -133,6 +149,8 @@ def ledger_turn(directory: Path, *, read_only: bool = False):
 
 class TrafficMeter:
     def __init__(self, root: Path, vendor: str, clock: Callable[[], float] = time.time):
+        if not valid_owner(vendor):
+            raise ValueError("invalid traffic owner")
         self.vendor = vendor
         self.clock = clock
         self.family = "tg" if vendor.startswith("@tg:") else "stock"
@@ -189,6 +207,12 @@ class TrafficMeter:
 
     def _record(self, task: str, *, request: bool = False, up: int = 0,
                 down: int = 0, cached: bool = False) -> None:
+        if not valid_task(task):
+            raise ValueError("invalid traffic task")
+        if type(up) is not int or type(down) is not int or up < 0 or down < 0:
+            raise ValueError("invalid traffic bytes")
+        if type(request) is not bool or type(cached) is not bool:
+            raise ValueError("invalid traffic flags")
         try:
             self._charge(task, request=request, up=up, down=down, cached=cached)
         except (sqlite3.Error, OverflowError, OSError) as exc:
@@ -282,6 +306,9 @@ class TrafficMeter:
     @contextmanager
     def watch(self, client: httpx.Client | httpx.AsyncClient, task: str):
         """Count raw HTTPX chunks before decoding and preserve client/proxy configuration."""
+        if not valid_task(task):
+            raise ValueError("invalid traffic task")
+
         def before(request: httpx.Request):
             size = request.headers.get("content-length")
             if size is None and "transfer-encoding" in request.headers:

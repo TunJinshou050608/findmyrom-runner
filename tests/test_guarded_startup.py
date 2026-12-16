@@ -319,7 +319,7 @@ def test_interface_stops_active_stream(directory, monkeypatch, asynchronous, cau
 
     async def read_async():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            with meter.watch(client, 'stream'):
+            with meter.watch(client, 'search'):
                 async with client.stream('GET', 'https://example.invalid/') as response:
                     async for chunk in response.aiter_raw():
                         delivered.append(chunk)
@@ -329,7 +329,7 @@ def test_interface_stops_active_stream(directory, monkeypatch, asynchronous, cau
             if asynchronous:
                 asyncio.run(read_async())
             else:
-                with httpx.Client(transport=httpx.MockTransport(handle)) as client, meter.watch(client, 'stream'):
+                with httpx.Client(transport=httpx.MockTransport(handle)) as client, meter.watch(client, 'metadata'):
                     with client.stream('GET', 'https://example.invalid/') as response:
                         delivered.extend(response.iter_raw())
         assert delivered == [b'good'] and closed == [True]

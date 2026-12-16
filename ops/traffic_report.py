@@ -8,10 +8,9 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 
-from fmr_core.traffic import BUDGETS, _limit, ledger_pin, interface_usage, ledger_turn
+from fmr_core.traffic import BUDGETS, _limit, ledger_pin, interface_usage, ledger_turn, valid_owner, valid_task
 
 EPOCH = date(1970, 1, 1)
 FIELDS = ("requests", "upload_bytes", "download_bytes", "not_modified")
@@ -48,8 +47,7 @@ def _read(path: Path, day: int, today: int):
         rows = db.execute("""SELECT vendor,task,requests,upload_bytes,download_bytes,not_modified
                              FROM traffic WHERE day=? ORDER BY vendor,task""", (day,)).fetchall()
     for name, task, *values in rows:
-        if (not isinstance(name,str) or not re.fullmatch(r"@tg:(?:fetch-[0-3]|clean)|[a-z0-9_-]{1,32}", name)
-                or task not in {"metadata","range","combined","search","directory","fetch_llm","clean_llm","dispatch"}
+        if (not valid_owner(name) or not valid_task(task)
                 or not all(type(n) is int and n >= 0 for n in values)):
             raise ValueError("invalid_traffic_row")
     return rows

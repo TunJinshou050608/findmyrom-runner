@@ -145,3 +145,42 @@ def test_readers_wait_out_writer_before_opening_sqlite(ledger, monkeypatch):
             assert not opened.done() and not inspected.done()
         assert opened.result(timeout=5)
         assert inspected.result(timeout=5) == pin
+
+
+@pytest.mark.parametrize('owner',['@tg:fetch-4','@tg:unknown','UpperCase','bad name','x'*33,''])
+def test_invalid_owner_never_touches_ledger(ledger,owner):
+    before=ledger.read_bytes()
+    with pytest.raises(ValueError,match='owner'):
+        with TrafficMeter(ledger.parent,owner) as m:
+            m._record('metadata',request=True)
+    assert ledger.read_bytes()==before
+    assert tr.inspect('preflight')['errors']==[]
+
+
+def test_unrecognized_watch_fails_before_request_or_ledger_change(ledger):
+    import httpx
+    sent=[]
+    before=ledger.read_bytes()
+    def reply(request):
+        sent.append(True)
+        return httpx.Response(200,content=b'ok')
+    with TrafficMeter(ledger.parent,'samsung') as meter, httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        with pytest.raises(ValueError,match='task'):
+            with meter.watch(client,'rotation-test'):
+                client.get('https://example.test')
+        assert not sent and not meter.counters
+        assert ledger.read_bytes()==before
+        with meter.watch(client,'metadata'):
+            client.get('https://example.test')
+        assert sent==[True]
+    assert tr.inspect('preflight')['errors']==[]
+
+
+@pytest.mark.parametrize('fields',[dict(task='test'),dict(task='metadata',up=-1),dict(task='metadata',down=1.5)])
+def test_invalid_direct_charge_cannot_break_other_jobs(ledger,fields):
+    before=ledger.read_bytes()
+    with TrafficMeter(ledger.parent,'samsung') as meter:
+        with pytest.raises(ValueError):
+            meter._record(**fields)
+    assert ledger.read_bytes()==before
+    assert tr.inspect('preflight')['errors']==[]
