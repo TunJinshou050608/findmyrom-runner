@@ -333,6 +333,32 @@ def validate_official_metadata_url(
     return urlunsplit(("https", host_lower, parsed.path, parsed.query, ""))
 
 
+def _finish_small_fota_error(response: httpx.Response, max_bytes: int) -> None:
+    """Keep HTTP/1.1 reusable after an unavailable Samsung model/region lookup."""
+    if response.status_code not in (403, 404, 410) or response.is_stream_consumed:
+        return
+    url = response.request.url
+    if url.host != "fota-cloud-dn.ospserver.net" or not re.fullmatch(
+        r"/firmware/[A-Z0-9]{3}/SM-[A-Z0-9]{3,16}/version\.xml", url.path
+    ):
+        return
+    headers = response.headers
+    length = headers.get("content-length", "")
+    if ("transfer-encoding" in headers or "close" in headers.get("connection", "").lower()
+            or not re.fullmatch(r"[0-9]{1,4}", length) or int(length) > min(max_bytes, 1024)):
+        return
+    # Read raw chunks through the traffic meter. Never decode, cache or return an error body.
+    remaining = int(length)
+    try:
+        for chunk in response.iter_raw():
+            remaining -= len(chunk)
+            if remaining < 0:
+                break
+    except httpx.TransportError:
+        # A failed drain must not convert the original rejection into a retriable error.
+        pass
+
+
 class OfficialMetadataHTTP:
     """Official-only metadata HTTP wrapper with 24 MiB cap, binary suffix block, and SQLite 304 cache."""
 
@@ -641,6 +667,7 @@ class OfficialMetadataHTTP:
                     raise _TransientMetadataHTTPError(status, resp.request, resp)
 
                 if status >= 400:
+                    _finish_small_fota_error(resp, self.max_bytes)
                     resp.raise_for_status()
 
                 cl_header = resp.headers.get("content-length")

@@ -705,3 +705,65 @@ def test_samsung_fus_backoff_and_lazy_notices(limited_step: str) -> None:
             with pytest.raises(httpx.HTTPStatusError):
                 adapter.fetch_releases(dev,http)
             assert len(calls) > before
+
+
+FOTA_CASE = "https://fota-cloud-dn.ospserver.net/firmware/TGY/SM-S9280/version.xml"
+
+
+class _SmallError(httpx.SyncByteStream):
+    def __init__(self, failure=None):
+        self.reads = 0
+        self.failure = failure
+
+    def __iter__(self):
+        self.reads += 1
+        if self.failure:
+            raise self.failure
+        yield b"x" * 191
+
+
+@pytest.mark.parametrize("status", [403, 404, 410])
+def test_small_fota_error_is_counted_without_decoding_or_caching(status, tmp_path, monkeypatch):
+    from fmr_core.traffic import TrafficMeter
+
+    monkeypatch.delenv("FMR_TRAFFIC_DIR", raising=False)
+    stream = _SmallError()
+    def handler(request):
+        return httpx.Response(status, headers={"Content-Length":"191", "Content-Encoding":"gzip"}, stream=stream)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client, TrafficMeter(tmp_path,"samsung") as meter:
+        with OfficialMetadataHTTP(client=client,cache_db_path=tmp_path/"cache.sqlite") as http, meter.watch(client,"metadata"):
+            with pytest.raises(httpx.HTTPStatusError) as refused:
+                http.get(FOTA_CASE)
+            assert refused.value.response.status_code == status
+            assert stream.reads == 1 and meter.counters["metadata"]["download_bytes"] == 191
+            assert http._cache_conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("status,headers,url", [
+    (403,{},FOTA_CASE), (403,{"Content-Length":"1025"},FOTA_CASE),
+    (403,{"Content-Length":"191","Connection":"close"},FOTA_CASE),
+    (403,{"Content-Length":"191","Transfer-Encoding":"chunked"},FOTA_CASE),
+    (403,{"Content-Length":"-1"},FOTA_CASE),
+    (403,{"Content-Length":"191"},"https://doc.samsungmobile.com/firmware/TGY/SM-S9280/version.xml"),
+    (403,{"Content-Length":"191"},FOTA_CASE.replace("version.xml","other.xml")),
+    (429,{"Content-Length":"191"},FOTA_CASE), (401,{"Content-Length":"191"},FOTA_CASE),
+])
+def test_fota_error_cleanup_skips_unbounded_bodies_and_unrelated_requests(status,headers,url):
+    stream=_SmallError()
+    with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(status,headers=headers,stream=stream))) as client:
+        with OfficialMetadataHTTP(client=client,max_retries=0) as http:
+            with pytest.raises(httpx.HTTPStatusError) as refused:
+                http.get(url)
+            assert refused.value.response.status_code == status
+            assert stream.reads == 0
+
+
+def test_fota_cleanup_never_retries_rejection_or_swallows_traffic_stop():
+    from fmr_core.traffic import TrafficLimit
+    for exc,expected in [(httpx.ReadError("connection closed"),httpx.HTTPStatusError),(TrafficLimit("stop"),TrafficLimit)]:
+        stream=_SmallError(exc)
+        with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(403,headers={"Content-Length":"191"},stream=stream))) as client:
+            with OfficialMetadataHTTP(client=client,sleep_fn=lambda _:pytest.fail("unexpected retry")) as http:
+                with pytest.raises(expected):
+                    http.get(FOTA_CASE)
+                assert stream.reads == 1
