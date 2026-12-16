@@ -37,10 +37,13 @@ def test_daemon_only_scans_due_devices(tmp_path):
     assert [r['devices_checked'] for r in batches] == [60, 60, 12, 0]
     assert [r['devices_discovered'] for r in batches] == [132] * 4
     assert len(set(adapter.calls)) == len(adapter.calls) == 132
-    assert _due_delay(tmp_path/'collectors/google.sqlite', 10090, 1800) == 1710
-    assert collect(tmp_path, adapter, 11800)['devices_checked'] == 60
-    assert collect(tmp_path, adapter, 11801)['devices_checked'] == 0
-    assert collect(tmp_path, adapter, 11802, freshness=None)['devices_checked'] == 60
+    # Both the daemon and scheduled collector apply the configured vendor floor.
+    assert _due_delay(tmp_path/'collectors/google.sqlite', 10090, 21600) == 21510
+    assert collect(tmp_path, adapter, 11800)['devices_checked'] == 0
+    assert collect(tmp_path, adapter, 31599)['devices_checked'] == 0
+    assert collect(tmp_path, adapter, 31600)['devices_checked'] == 60
+    assert collect(tmp_path, adapter, 31601)['devices_checked'] == 0
+    assert collect(tmp_path, adapter, 31602, freshness=None)['devices_checked'] == 60
 
 
 def test_failed_device_cannot_starve_unseen_peers_and_recovers(tmp_path):

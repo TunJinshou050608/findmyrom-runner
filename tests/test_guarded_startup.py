@@ -357,7 +357,7 @@ def test_checkin_vendor_refresh_and_deferred_work(tmp_path, vendor):
                              freshness_seconds=freshness)['devices_checked']
     settings=daemon.load_enabled_vendors(ROOT/'config/vendors.yaml')
     assert daemon._vendor_refresh(settings[vendor],1800)==load_vendor_configs()[vendor].min_refresh_seconds==86400
-    assert daemon._vendor_refresh(settings['vivo'],1800)==1800
+    assert daemon._vendor_refresh(settings['vivo'],1800)==21600
     assert check(100000)==2
     db=tmp_path/'collectors'/(vendor+'.sqlite')
     assert daemon._due_delay(db,101800,86400)==84600
@@ -386,3 +386,35 @@ def test_bad_vendor_interval_rejected_by_both_paths(tmp_path,value):
     cfg.write_text('vendors:\n  itel:\n    min_refresh_seconds: '+repr(value)+'\n')
     with pytest.raises(ValueError):
         load_vendor_configs(cfg)
+
+
+def test_automatic_revisits_follow_publish_cadence(tmp_path):
+    from fmr_ingest_stock.adapters import load_vendor_configs
+    from fmr_ingest_stock.adapters.base import AdapterDevice
+    from fmr_ingest_stock.pipeline.collector import run_collector
+
+    enabled = daemon.load_enabled_vendors(ROOT/'config/vendors.yaml')
+    parsed = load_vendor_configs()
+    for name, entry in enabled.items():
+        interval = 86400 if name in {'itel','infinix','tecno'} else 21600
+        assert daemon._vendor_refresh(entry,1800) == parsed[name].min_refresh_seconds == interval
+        assert daemon._vendor_refresh(entry,172800) == 172800
+
+    class Local:
+        size = 1
+        def discover_devices(self,http):
+            return [AdapterDevice(codename=f'dev{i}',brand_id='xiaomi',marketing_name='Sample',
+                                  boot_partition_type='boot') for i in range(self.size)]
+        def fetch_releases(self,device,http):
+            return []
+    adapter = Local()
+    def run(at, freshness=1800):
+        return run_collector('xiaomi', state_dir=tmp_path, adapter=adapter, now_fn=lambda:at,
+                             freshness_seconds=freshness)['devices_checked']
+    assert run(100000) == 1
+    assert run(101800) == 0
+    adapter.size = 2
+    assert run(101801) == 1
+    assert run(121599) == 0
+    assert run(121600) == 1
+    assert run(121601,None) == 2

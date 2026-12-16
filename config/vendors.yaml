@@ -2,9 +2,11 @@
 # Zero third-party mirrors or aggregator feeds permitted.
 schema_version: 4
 
+# Align automatic revisits with the six-hour schedule. Discovery and due retries still run.
 vendors:
   google:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: google
     status: active_official
     tier: official
@@ -16,6 +18,7 @@ vendors:
 
   samsung:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: samsung
     status: active_official
     tier: official
@@ -27,6 +30,7 @@ vendors:
 
   xiaomi:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: xiaomi
     status: active_official
     tier: official
@@ -38,6 +42,7 @@ vendors:
 
   oneplus:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: oneplus
     status: active_official
     tier: official
@@ -49,6 +54,7 @@ vendors:
 
   oppo:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: oppo
     status: active_official
     tier: official
@@ -60,6 +66,7 @@ vendors:
 
   realme:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: realme
     status: active_official
     tier: official
@@ -71,6 +78,7 @@ vendors:
 
   asus:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: asus
     status: active_official
     tier: official
@@ -92,6 +100,7 @@ vendors:
 
   vivo:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: vivo
     status: active_official
     tier: official
@@ -159,6 +168,7 @@ vendors:
 
   sony:
     enabled: true
+    min_refresh_seconds: 21600
     adapter: sony
     status: active_official
     tier: official
