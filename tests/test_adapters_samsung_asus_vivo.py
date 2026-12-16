@@ -655,3 +655,53 @@ def test_edge_cases_dflt_page_cold_resolve_and_third_party_url_rejection() -> No
             assert resolved.file_size_str == "1.00 GB"
             assert resolved.original_official_url.startswith("https://findmyrom.com/stock/refresh/")
 
+
+
+@pytest.mark.parametrize("limited_step", ["nonce", "info", "unavailable"])
+def test_samsung_fus_backoff_and_lazy_notices(limited_step: str) -> None:
+    from fmr_ingest_stock.cooldown import HostCooldown
+
+    now = [100]
+    def clock():
+        return now[0]
+
+    calls = []
+    host = "neofussvr.sslcs.cdngc.net"
+    def handle(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.host)
+        if req.url.host == "storage.googleapis.com":
+            return httpx.Response(200, text="Retail Branding,Marketing Name,Device,Model\nSamsung,Galaxy S24 Ultra,e3q,SM-S9280\n")
+        if req.url.host == "fota-cloud-dn.ospserver.net":
+            return httpx.Response(200, text='<versioninfo><firmware><version><latest o="17">S9280ZHS4AXK1/S9280OZS4AXK1/S9280ZCU4AXK1</latest></version></firmware></versioninfo>')
+        assert req.url.host == host
+        if limited_step != "nonce" and "GenerateNonce" in req.url.path:
+            return httpx.Response(200, headers={"nonce":"abcdefghijklmnop"})
+        if limited_step == "unavailable":
+            return httpx.Response(404)
+        return httpx.Response(429, headers={"Retry-After":"1800"})
+
+    adapter = SamsungAdapter(cscs=("TGY",))
+    limits = HostCooldown(clock, {})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        with OfficialMetadataHTTP(client=client, cooldown=limits, now_fn=clock) as http:
+            dev = adapter.discover_devices(http)[0]
+            if limited_step == "unavailable":
+                assert adapter.fetch_releases(dev,http) == []
+                assert calls.count(host) == 2
+                assert "doc.samsungmobile.com" not in calls
+                assert not limits.drain()
+                return
+            with pytest.raises(httpx.HTTPStatusError):
+                adapter.fetch_releases(dev,http)
+            assert calls.count(host) == (1 if limited_step == "nonce" else 2)
+            assert limits.drain() == {host:1900}
+            assert http.limited_until == 1900
+            before = len(calls)
+            now[0] = 1899
+            with pytest.raises(httpx.HTTPError):
+                adapter.fetch_releases(dev,http)
+            assert len(calls) == before
+            now[0] = 1900
+            with pytest.raises(httpx.HTTPStatusError):
+                adapter.fetch_releases(dev,http)
+            assert len(calls) > before

@@ -137,6 +137,18 @@ def _fus_sleep_fn(client: httpx.Client) -> Any:
     return time.sleep
 
 
+def _checked_fus_info(http: OfficialMetadataHTTP, model: str, csc: str, version: str) -> dict[str, Any]:
+    # FUS posts directly via the underlying client. Share the collector's persisted cooldown.
+    http._check_limit(FUS_HOST)
+    _clear_fus_session_cookies(http._client)
+    try:
+        return SmartFUS(http._client, sleep_fn=_fus_sleep_fn(http._client)).binary_info(model, csc, version)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            http._check_limit(FUS_HOST, exc.response)
+        raise
+
+
 class SamsungAdapter(VendorAdapter):
     """100% official Samsung stock firmware adapter."""
 
@@ -256,13 +268,13 @@ class SamsungAdapter(VendorAdapter):
             f"{FUS_HOST}NF_SmartDownloadBinaryInform.do",
             allowed_hosts=http.allowed_hosts,
         )
-        sleep_fn = _fus_sleep_fn(http._client)
         for attempt in range(2):
-            _clear_fus_session_cookies(http._client)
             try:
-                return SmartFUS(http._client, sleep_fn=sleep_fn).binary_info(
-                    model, csc, norm_version
-                )
+                return _checked_fus_info(http, model, csc, norm_version)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 429:
+                    raise
+                return None
             except FUSAuthError:
                 if attempt == 1:
                     return None
@@ -275,6 +287,7 @@ class SamsungAdapter(VendorAdapter):
         device: AdapterDevice,
         http: OfficialMetadataHTTP,
     ) -> list[AdapterRelease]:
+        http._check_limit(FUS_HOST)
         models = self._extract_device_models(device)
         if not models:
             return []
@@ -307,12 +320,7 @@ class SamsungAdapter(VendorAdapter):
                 if not candidates:
                     continue
 
-                # Fetch official doc.samsungmobile.com build notices once per active (model, csc)
-                try:
-                    notices = fetch_model_csc_notices(http, model, csc)
-                except Exception:
-                    notices = {}
-
+                notices = None
                 for norm_ver, xml_os in candidates:
                     dedup_key = (model, csc, norm_ver)
                     if dedup_key in seen_identities:
@@ -334,6 +342,13 @@ class SamsungAdapter(VendorAdapter):
                     csc_ver = parts[1] if len(parts) > 1 else ap
                     cp = parts[2] if len(parts) > 2 else ap
 
+                    # Request notices only for a confirmed package, once per model/CSC.
+                    if notices is None:
+                        try:
+                            notices = fetch_model_csc_notices(http, model, csc)
+                        except Exception:
+                            http.check_complete()
+                            notices = {}
                     notice = notices.get(ap) or {}
                     android_ver = notice.get("android") or xml_os or "unknown"
                     pub_date = notice.get("date") or extract_binary_name_date(fus_info.get("filename"))
@@ -405,12 +420,7 @@ class SamsungAdapter(VendorAdapter):
             f"{FUS_HOST}NF_SmartDownloadBinaryInform.do",
             allowed_hosts=http.allowed_hosts,
         )
-        _clear_fus_session_cookies(http._client)
-        fus_info = SmartFUS(http._client, sleep_fn=_fus_sleep_fn(http._client)).binary_info(
-            release.model_code,
-            release.region_code,
-            norm_ver,
-        )
+        fus_info = _checked_fus_info(http, release.model_code, release.region_code, norm_ver)
         refresh_source, refresh_url = _build_samsung_refresh_descriptor(
             model=release.model_code,
             csc=release.region_code,

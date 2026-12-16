@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 HOST='https://neofussvr.sslcs.cdngc.net/'
 # Shared protocol constant published by the upstream client, not an account key.
 AUTH_KEY=bytes.fromhex('422e73733617ae2b198940fd4e32b0a5')
-TRANSIENT_FUS_HTTP_STATUSES=frozenset({429, 500, 502, 503, 504})
+TRANSIENT_FUS_HTTP_STATUSES=frozenset({500, 502, 503, 504})
 DEFAULT_FUS_MAX_RETRIES=2
 DEFAULT_FUS_RETRY_BASE_SECONDS=0.4
 UNAVAILABLE_FUS_STATUSES=frozenset(
