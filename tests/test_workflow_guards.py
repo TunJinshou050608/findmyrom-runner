@@ -41,10 +41,9 @@ def test_production_jobs_require_main_and_never_use_untrusted_pr_target():
         workflow = load(path.name)
         assert 'pull_request_target' not in workflow['on']
         for name, job in workflow['jobs'].items():
-            if path.name != 'tg_cache_probe.yml':
-                for step in job.get('steps', []):
-                    if step.get('uses') == 'actions/checkout@v4' and 'repository' not in step.get('with', {}):
-                        assert step.get('with', {}).get('persist-credentials') is False, (path.name, name)
+            for step in job.get('steps', []):
+                if step.get('uses') == 'actions/checkout@v4' and 'repository' not in step.get('with', {}):
+                    assert step.get('with', {}).get('persist-credentials') is False, (path.name, name)
             if job.get('environment') != 'production':
                 continue
             assert "github.ref == 'refs/heads/main'" in job.get('if', ''), (path.name, name)
@@ -134,8 +133,21 @@ def test_publisher_and_schema_workflows_are_decoupled_and_serialized():
     pub_text = (WORKFLOWS / 'catalogue_publish.yml').read_text(encoding='utf-8')
     pub = load('catalogue_publish.yml')
     assert pub['permissions'] == {'contents': 'read'}
-    assert 'schedule' not in pub['on']
-    assert 'workflow_dispatch' in pub['on']
+    assert set(pub['on']) == {'schedule', 'workflow_dispatch'}
+    assert pub['on']['schedule'] == [{'cron': '17 22 * * *'}]  # UTC
+    inputs = pub['on']['workflow_dispatch']['inputs']
+    assert inputs['scope']['options'] == ['all', 'stock', 'tg']
+    assert inputs['scope']['default'] == 'all'
+    assert inputs['batch_size']['default'] == '40'
+    assert inputs['stock_vendor']['default'] == inputs['stock_max_batches']['default'] == ''
+    assert 'concurrency' not in pub
+    assert pub['jobs']['telegram']['concurrency'] == {
+        'group': 'tg-local-d1-publication',
+        'cancel-in-progress': False,
+    }
+    assert pub['jobs']['telegram']['if'] == (
+        "github.ref == 'refs/heads/main' && inputs.scope != 'stock' && vars.FMR_TG_D1_WRITES_PAUSED != 'true'"
+    )
     assert set(pub['jobs']) == {'publish', 'telegram'}
     for forbidden in (
         'catalogue_publish_monitor',
@@ -149,6 +161,9 @@ def test_publisher_and_schema_workflows_are_decoupled_and_serialized():
 
     publish_job = pub['jobs']['publish']
     assert publish_job['environment'] == 'production'
+    assert publish_job['if'] == (
+        "github.ref == 'refs/heads/main' && inputs.scope != 'tg' && vars.FMR_D1_WRITES_PAUSED != 'true'"
+    )
     assert publish_job['timeout-minutes'] == 360
     assert publish_job['concurrency'] == {
         'group': 'catalogue-d1-publisher',
@@ -159,6 +174,8 @@ def test_publisher_and_schema_workflows_are_decoupled_and_serialized():
     schema_text = (WORKFLOWS / 'deploy_schema.yml').read_text(encoding='utf-8')
     schema = load('deploy_schema.yml')
     assert schema['permissions'] == {'contents': 'read'}
+    assert set(schema['on']) == {'push', 'workflow_dispatch'}
+    assert schema['on']['push']['branches'] == ['main']
     assert set(schema['jobs']) == {'migrate'}
     assert 'gh workflow run' not in schema_text
     migrate_job = schema['jobs']['migrate']
@@ -169,7 +186,7 @@ def test_publisher_and_schema_workflows_are_decoupled_and_serialized():
     assert 'fmr_core.firmware_metadata_schema --apply' in str(migrate_job['steps'])
 
     # All v4 stock/schema jobs check out directly into isolated $GITHUB_WORKSPACE
-    # and reuse the immutable /opt/fmr-venvs cache with flock + temp fallback.
+    # Collectors require the prepared environment. Only migration can bootstrap on the host.
     v4_jobs = [
         load('_collect_vendor.yml')['jobs']['collect'],
         load('catalogue_schedule.yml')['jobs']['plan'],
@@ -181,8 +198,12 @@ def test_publisher_and_schema_workflows_are_decoupled_and_serialized():
         checkout = next(s for s in job['steps'] if s.get('uses') == 'actions/checkout@v4')
         assert checkout['with'] == {'persist-credentials': False}
         steps_blob = str(job['steps'])
-        assert '/opt/fmr-venvs' in steps_blob
-        assert 'flock' in steps_blob
+        if job == migrate_job:
+            assert '/opt/fmr-venvs' in steps_blob
+            assert 'flock' in steps_blob
+        else:
+            assert 'actions_preflight.sh stock' in job['steps'][0]['run']
+            assert '/opt/fmr-venvs' in (ROOT/'ops/actions_preflight.sh').read_text()
 
 
 def _extract_cli_tokens_from_workflow_run(run_script: str, replacements: dict[str, str]) -> list[str]:
@@ -192,6 +213,33 @@ def _extract_cli_tokens_from_workflow_run(run_script: str, replacements: dict[st
     match = re.search(r'python\s+-m\s+fmr_ingest_stock\.pipeline\.cli\s+(.+)', joined)
     assert match is not None, f'Could not locate pipeline CLI invocation in:\n{run_script}'
     return shlex.split(match.group(1).splitlines()[0])
+
+
+def _publish_cli_tokens(script: str, vendor: str, batches: str) -> list[str]:
+    """Model this exact argument array without evaluating shell or workflow commands."""
+    prefix, marker, command = script.partition('python -m fmr_ingest_stock.pipeline.cli publish')
+    assert marker and marker not in command
+    lines = [line.strip() for line in prefix.splitlines() if line.strip()]
+    assert lines == [
+        'EXTRA_ARGS=()',
+        'if [ -n "${{ inputs.stock_vendor }}" ]; then',
+        'EXTRA_ARGS+=(--vendor "${{ inputs.stock_vendor }}")',
+        'fi',
+        'if [ -n "${{ inputs.stock_max_batches }}" ]; then',
+        'EXTRA_ARGS+=(--max-batches "${{ inputs.stock_max_batches }}")',
+        'fi',
+    ]
+    assert command.rstrip().endswith('"${EXTRA_ARGS[@]}"')
+    tokens = _extract_cli_tokens_from_workflow_run(
+        marker + command,
+        {'$FMR_STAGING_V4_DIR': '/tmp/s', "${{ inputs.batch_size || '40' }}": '40'},
+    )
+    assert tokens.pop() == '${EXTRA_ARGS[@]}'
+    for value, line in [(vendor, lines[2]), (batches, lines[5])]:
+        flag, _ = shlex.split(line.removeprefix('EXTRA_ARGS+=(').removesuffix(')'))
+        if value:
+            tokens.extend((flag, value))
+    return tokens
 
 
 def test_workflow_pipeline_cli_args_never_drift(monkeypatch, tmp_path: Path):
@@ -235,12 +283,14 @@ def test_workflow_pipeline_cli_args_never_drift(monkeypatch, tmp_path: Path):
         s for s in collect_wf['jobs']['collect']['steps']
         if 'fmr_ingest_stock.pipeline.cli collect' in s.get('run', '')
     )
+    assert collect_step['env']=={'VENDOR':'${{ inputs.vendor }}','MAX_SECONDS':'${{ inputs.max_seconds }}'}
     collect_tokens = _extract_cli_tokens_from_workflow_run(
         collect_step['run'],
         {
-            '${{ inputs.vendor }}': 'google',
+            '$VENDOR': 'google',
             '${FMR_STAGING_V4_DIR:-/var/lib/findmyrom/staging-v4}': '/tmp/s',
-            '${{ inputs.max_seconds }}': '600',
+            '$MAX_SECONDS': '600',
+            '"$@"': '--freshness-seconds 1800',
         },
     )
     parsed_wf_collect = parser.parse_args(collect_tokens)
@@ -248,24 +298,30 @@ def test_workflow_pipeline_cli_args_never_drift(monkeypatch, tmp_path: Path):
     assert parsed_wf_collect.vendor == 'google'
     assert parsed_wf_collect.state_dir == '/tmp/s'
     assert parsed_wf_collect.max_seconds == 600
+    assert parsed_wf_collect.freshness_seconds == 1800
 
     publish_wf = load('catalogue_publish.yml')
     publish_step = next(
         s for s in publish_wf['jobs']['publish']['steps']
         if 'fmr_ingest_stock.pipeline.cli publish' in s.get('run', '')
     )
-    publish_tokens = _extract_cli_tokens_from_workflow_run(
-        publish_step['run'],
-        {
-            '$FMR_STAGING_V4_DIR': '/tmp/s',
-            "${{ inputs.batch_size || '40' }}": '40',
-        },
-    )
-    parsed_wf_publish = parser.parse_args(publish_tokens)
-    assert parsed_wf_publish.command == 'publish'
-    assert parsed_wf_publish.state_dir == '/tmp/s'
-    assert parsed_wf_publish.batch_size == 40
-    assert parsed_wf_publish.stop_before_utc_midnight == 60
+    assert publish_step['shell'] == 'bash'
+    for vendor, batches in [('', ''), ('google', ''), ('', '2'), ('google,xiaomi', '3')]:
+        tokens = _publish_cli_tokens(publish_step['run'], vendor, batches)
+        expected = ['publish', '--state-dir', '/tmp/s', '--batch-size', '40',
+                    '--stop-before-utc-midnight', '60']
+        if vendor:
+            expected.extend(['--vendor', vendor])
+        if batches:
+            expected.extend(['--max-batches', batches])
+        assert tokens == expected
+        parsed_wf_publish = parser.parse_args(tokens)
+        assert parsed_wf_publish.command == 'publish'
+        assert parsed_wf_publish.state_dir == '/tmp/s'
+        assert parsed_wf_publish.batch_size == 40
+        assert parsed_wf_publish.stop_before_utc_midnight == 60
+        assert parsed_wf_publish.vendor == vendor
+        assert parsed_wf_publish.max_batches == (int(batches) if batches else None)
 
     # End-to-end main() dispatch passes max_collect_seconds=600 and state_dir into run_collector
     captured_collect: list[dict] = []
@@ -372,7 +428,7 @@ def test_local_collect_daemon_adaptive_sleep_and_next_due(tmp_path: Path):
     now_ts = 10_000
 
     try:
-        # 1. Any device with last_checked_at == 0 -> 0s sleep (immediate next pass)
+        # 1. Any device with last_checked_at == 0 -> minimum pause
         conn.execute(
             """
             INSERT INTO collector_devices (
@@ -385,15 +441,15 @@ def test_local_collect_daemon_adaptive_sleep_and_next_due(tmp_path: Path):
             (now_ts, now_ts - 100, now_ts),
         )
         conn.commit()
-        assert local_collect_daemon.compute_vendor_sleep_seconds(db_path, now_ts=now_ts) == 0
+        assert local_collect_daemon.compute_vendor_sleep_seconds(db_path, now_ts=now_ts) == 30
 
-        # 2. Any device older than freshness window (now - 1800) -> 0s sleep
+        # 2. Any device older than freshness window (now - 1800) -> minimum pause
         conn.execute(
             "UPDATE collector_devices SET last_checked_at = ? WHERE codename = 'dev_unseen'",
             (now_ts - 1801,),
         )
         conn.commit()
-        assert local_collect_daemon.compute_vendor_sleep_seconds(db_path, now_ts=now_ts) == 0
+        assert local_collect_daemon.compute_vendor_sleep_seconds(db_path, now_ts=now_ts) == 30
 
         # 3. 100% of devices fresh: oldest checked 1680s ago -> next due in 120s -> sleep 120s
         conn.execute(
@@ -437,7 +493,7 @@ def test_local_collect_daemon_adaptive_sleep_and_next_due(tmp_path: Path):
         conn.commit()
         assert local_collect_daemon.compute_vendor_sleep_seconds(db_path, now_ts=now_ts) == 90
 
-        # 7. Batch hit max_devices / max_collect_seconds -> 0s sleep even if SQLite shows fresh
+        # 7. Batch hit max_devices / max_collect_seconds -> retain the earlier deferred retry when fresh
         assert (
             local_collect_daemon.compute_vendor_sleep_seconds(
                 db_path,
@@ -446,7 +502,7 @@ def test_local_collect_daemon_adaptive_sleep_and_next_due(tmp_path: Path):
                 vendor_cfg={'max_devices': 25, 'max_collect_seconds': 600},
                 elapsed_seconds=12.0,
             )
-            == 0
+            == 90
         )
         assert (
             local_collect_daemon.compute_vendor_sleep_seconds(
@@ -456,7 +512,7 @@ def test_local_collect_daemon_adaptive_sleep_and_next_due(tmp_path: Path):
                 vendor_cfg={'max_devices': 25, 'max_collect_seconds': 600},
                 elapsed_seconds=601.0,
             )
-            == 0
+            == 90
         )
 
         # 8. Non-zero exit code -> min_sleep_seconds backoff
@@ -487,3 +543,212 @@ def test_local_collect_daemon_restarts_when_vendors_yaml_changes(tmp_path: Path,
 
     monkeypatch.setattr(local_collect_daemon.subprocess, 'run', fake_run)
     assert local_collect_daemon._sync_git_checkout(repo) is True
+
+
+def test_local_collect_daemon_backoff_and_restart(tmp_path: Path):
+    from ops import local_collect_daemon as daemon
+
+    db = tmp_path / 'absent.sqlite'
+    state = tmp_path / 'locks' / 'vendor.cooldown.json'
+    assert daemon.compute_vendor_sleep_seconds(db, now_ts=500, min_sleep_seconds=0) == 1
+    assert not daemon._made_progress(db, {'status': 'skipped_locked'}, 500)
+    assert not daemon._made_progress(db, None, 500)
+    delays = [daemon.compute_vendor_sleep_seconds(db, now_ts=500, stalled_passes=n)
+              for n in (1, 2, 3, 4, 5, 50)]
+    assert delays == [30, 60, 120, 240, 300, 300]
+    daemon._save_cooldown(state, 620, 3)
+    assert daemon._read_cooldown(state, 535, 300) == (85, 3)
+    assert daemon._read_cooldown(state, 650, 300) == (0, 3)
+    state.write_text('invalid')
+    assert daemon._read_cooldown(state, 550, 300) == (0, 0)
+
+
+def test_local_collect_daemon_capped_rotation_with_virtual_clock(tmp_path: Path, monkeypatch):
+    """Never contact a network; drive a single worker synchronously through restarts."""
+    from types import SimpleNamespace
+    import threading
+    from fmr_ingest_stock.pipeline.collector import _open_collector_db
+    from ops import local_collect_daemon as daemon
+
+    vendors = tmp_path / 'vendors.yaml'
+    vendors.write_text('vendors:\n  google:\n    enabled: true\n    max_devices: 1\n')
+    db = tmp_path / 'collectors' / 'google.sqlite'
+    conn = _open_collector_db(db)
+    conn.executemany(
+        """INSERT INTO collector_devices (
+        codename,brand_id,marketing_name,model_numbers_json,boot_partition_type,
+        device_sha256,updated_at,last_checked_at)
+        VALUES (?, 'google','abc','[]','boot','hash',1,0)""",
+        [('dev1',), ('dev2',)],
+    )
+    conn.commit()
+    now = 10_000
+    until = now + 31
+    calls = []
+    failures = False
+
+    class ClockEvent:
+        def is_set(self):
+            return now >= until
+
+        def wait(self, timeout):
+            nonlocal now
+            assert 0 < timeout <= 300
+            now = min(until, now + timeout)
+            return self.is_set()
+
+    def worker(*, target, args, **kwargs):
+        return SimpleNamespace(start=lambda: target(*args), join=lambda **kw: None)
+
+    def collect(**kwargs):
+        calls.append(now)
+        if failures:
+            return 0, {'status': 'ok', 'devices_checked': 1, 'device_fetch_errors': 1}, 0
+        conn.execute('UPDATE collector_devices SET last_checked_at=? WHERE codename IN '
+                     '(SELECT codename FROM collector_devices ORDER BY last_checked_at LIMIT 1)', (now,))
+        conn.commit()
+        return 0, {'status': 'ok', 'devices_discovered': 2, 'devices_checked': 1}, 0
+
+    monkeypatch.setattr(daemon, '_run_vendor_once', collect)
+    monkeypatch.setattr(daemon, 'threading', SimpleNamespace(Event=ClockEvent, Lock=threading.Lock, Thread=worker))
+
+    def run():
+        assert daemon.run_daemon(runner_dir=tmp_path, state_dir=tmp_path,
+                                 vendors_yaml_path=vendors, now_fn=lambda: now) == 0
+
+    try:
+        run()
+        assert calls == [10_000, 10_030]
+        failures = True
+        until = 11_831
+        run()
+        assert calls[2:] == [11_800, 11_830]
+        until = 11_891
+        run()
+        assert calls[-1] == 11_890
+        failures = False
+        until = 12_041
+        run()
+        assert calls[4:] == [11_890, 12_010, 12_040]
+    finally:
+        conn.close()
+
+
+def test_tg_initialized_skips_checkout_and_install(tmp_path):
+    jobs = load('telegram_fetch.yml')['jobs']
+    assert jobs['fetch']['needs'] == 'initialize'
+    check, *setup = jobs['initialize']['steps']
+    assert check['id'] == 'local'
+    assert check['working-directory'] == '${{ github.workspace }}'
+    assert any('local_runtime initialize' in step.get('run', '') for step in setup)
+    assert all(step['if'] == "steps.local.outputs.needed == 'true'" for step in setup)
+    for initialized in (False, True):
+        if initialized:
+            (tmp_path / 'initialized.json').write_text('{}')
+        out = tmp_path / str(initialized)
+        subprocess.run(['bash', '-e', '-c', check['run']], cwd=tmp_path, check=True,
+                       env=dict(os.environ, FMR_TG_STATE_DIR=str(tmp_path), GITHUB_OUTPUT=str(out)))
+        assert out.read_text().strip() == ('needed=false' if initialized else 'needed=true')
+
+
+def test_tg_uses_prepared_runtime_and_checks_before_checkout_or_dispatch():
+    fetch = load("telegram_fetch.yml")["jobs"]
+    clean = load("telegram_clean.yml")["jobs"]["clean"]
+    for name,job in [("initialize",fetch["initialize"]),("fetch",fetch["fetch"]),("clean",clean)]:
+        steps = job["steps"]
+        checkout = next(i for i,s in enumerate(steps) if s.get("uses")=="actions/checkout@v4")
+        check = steps[checkout-1]
+        assert check["working-directory"] == "${{ github.workspace }}"
+        assert "actions_preflight.sh " in check["run"]
+        assert "cmp -s fmr_core/traffic.py" in steps[checkout+1]["run"]
+        assert steps[checkout]["with"]["path"] == job["defaults"]["run"]["working-directory"]
+        assert "github.run_id" not in steps[checkout]["with"]["path"]
+        assert "pip install" not in str(steps)
+    for job in (clean,fetch["handoff"]):
+        script=next(step["run"] for step in job["steps"] if "gh workflow run" in step.get("run",""))
+        assert script.index("actions_preflight.sh") < script.index("gh workflow run")
+        subprocess.run(["bash","-n"],input=script,text=True,check=True)
+    upload=next(step for step in clean["steps"] if step.get("uses")=="actions/upload-artifact@v4")
+    assert "steps.clean.outcome == 'success'" in upload["if"]
+    assert "full-quality-*" not in upload["with"]["path"]
+
+
+def test_scheduled_stock_preflight_and_freshness(tmp_path):
+    for name,job in [('catalogue_schedule.yml','plan'),('_collect_vendor.yml','collect')]:
+        steps=load(name)['jobs'][job]['steps']
+        assert steps[0]['if']=="runner.environment != 'github-hosted'"
+        assert steps[2]['if']==steps[0]['if']
+        for pin,rc in [('',2), ('bad',2), ('a'*20,0)]:
+            check="cmp(){ return 0; }\n"+steps[2]['run']
+            assert subprocess.run(['bash','-c',check],cwd=tmp_path,
+                                  env=dict(os.environ,FMR_TRAFFIC_PIN=pin)).returncode==rc
+        assert steps[0]['run'].endswith('actions_preflight.sh stock')
+        assert steps[1]['uses']=='actions/checkout@v4'
+        assert 'cmp -s fmr_core/traffic.py' in steps[2]['run']
+        for step in steps:
+            if 'pip install' in step.get('run',''):
+                assert step['if']=="runner.environment == 'github-hosted'"
+    script=next(s['run'] for s in steps if 'cli collect' in s.get('run',''))
+    for event in ['schedule','workflow_dispatch']:
+        cmd='python(){ printf "%s\\n" "$@"; }\n'+script
+        output=subprocess.run(['bash','-c',cmd],cwd=tmp_path,check=True,text=True,capture_output=True,
+                              env=dict(os.environ,GITHUB_EVENT_NAME=event,VENDOR='vivo',MAX_SECONDS='600'))
+        args=output.stdout.splitlines()
+        assert ('--freshness-seconds' in args)==(event=='schedule')
+        if event=='schedule':
+            assert args[-2:]==['--freshness-seconds','1800']
+        assert args[args.index('--vendor')+1]=='vivo'
+
+
+def test_recurring_publish_and_review_require_prepared_host():
+    for workflow,job in [('catalogue_publish.yml','publish'),('catalogue_publish.yml','telegram'),('services.yml','download_health')]:
+        steps=load(workflow)['jobs'][job]['steps']
+        assert 'actions_preflight.sh' in steps[0]['run']
+        assert steps[1]['uses']=='actions/checkout@v4'
+        assert 'FMR_TRAFFIC_PIN' in steps[2]['run'] and 'cmp -s requirements.txt' in steps[2]['run']
+        if job=='telegram':
+            assert steps[0]['working-directory']=='${{ github.workspace }}'
+            assert steps[1]['with']['path']=='tg-code-publish'
+        for step in steps:
+            if 'pip install' in step.get('run',''):
+                assert job=='publish' and step['if']=="runner.environment == 'github-hosted'"
+
+
+def test_manual_maintenance_uses_prepared_runtime_on_103(tmp_path):
+    for workflow,job,role,entry in [
+        ('tg_dedup','dedup','initialize','fmr_ingest_stock.dedup_tg_links'),
+        ('tg_reprocess','reprocess','initialize','fmr_tg_scanner.reprocess'),
+        ('tg_cache_probe','probe','initialize','fmr_tg_scanner.cache_probe'),
+        ('services','check','stock','pytest'),
+    ]:
+        steps=load(workflow+'.yml')['jobs'][job]['steps']
+        guard,checkout,validate=steps[:3]
+        assert guard['working-directory']=='${{ github.workspace }}'
+        assert guard['run'].endswith('actions_preflight.sh '+role)
+        assert checkout['uses']=='actions/checkout@v4' and checkout['with']['persist-credentials'] is False
+        assert 'cmp -s requirements.txt' in validate['run'] and 'cmp -s fmr_core/traffic.py' in validate['run']
+        assert any(' -m '+entry in s.get('run','') for s in steps[3:])
+        for step in steps:
+            if any(command in step.get('run','') for command in ['pip install','-m venv']):
+                assert workflow=='tg_dedup' and step['if']=="runner.environment == 'github-hosted'"
+            if 'run' in step:
+                subprocess.run(['bash','-n','-c',step['run']],check=True)
+        if workflow=='tg_dedup':
+            assert guard['if']==validate['if']=="runner.environment != 'github-hosted'"
+        else:
+            assert 'if' not in guard and 'if' not in validate
+        for pin,cmp_result,expected in [('',0,2),('a'*20,1,1),('a'*20,0,0)]:
+            command='cmp(){ return '+str(cmp_result)+'; }\n'+validate['run']
+            assert subprocess.run(['bash','-c',command],cwd=tmp_path,env=dict(os.environ,FMR_TRAFFIC_PIN=pin)).returncode==expected
+
+
+def test_local_workflow_python_modules_exist():
+    for path in WORKFLOWS.glob('*.yml'):
+        for module in re.findall(r' -m (fmr[.\w]+)',path.read_text()):
+            base=ROOT.joinpath(*module.split('.'))
+            assert base.with_suffix('.py').is_file() or (base/'__main__.py').is_file(), (path.name,module)
+    dedup=load('tg_dedup.yml')
+    assert 'apply' not in dedup['on']['workflow_dispatch']['inputs']
+    assert dedup['permissions']=={'contents':'read'}
+    steps=dedup['jobs']['dedup']['steps']
+    assert 'if' not in steps[-1] and steps[-1]['with']['if-no-files-found']=='error'

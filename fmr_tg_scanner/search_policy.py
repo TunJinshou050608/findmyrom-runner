@@ -1,5 +1,6 @@
 """Device and resource decisions must be grounded in the actual Telegram post."""
 import json
+from fmr_core.traffic import TrafficLimit
 import re
 from urllib.parse import urlsplit, unquote
 from .rule_extractor import (
@@ -353,6 +354,8 @@ def analyse(message, target, names, all_names, profile='', *, llm_callable=None)
                         reason = 'excluded_mainstream_official_rom'
                     elif cls == 'not_a_release':
                         reason = 'not_a_release'
+        except TrafficLimit:
+            raise
         except Exception:
             pass
 
@@ -362,6 +365,8 @@ def analyse(message, target, names, all_names, profile='', *, llm_callable=None)
         try:
             candidate = llm_callable(text, target=target, rule_reason='taxonomy_enrichment')
             if valid_decision(candidate):llm_res = candidate
+        except TrafficLimit:
+            raise
         except Exception:
             pass
     package['taxonomy'] = classify(message, package, device_names=names, accepted=reason == 'accepted', llm_output=llm_res)

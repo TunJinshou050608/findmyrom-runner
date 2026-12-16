@@ -18,11 +18,20 @@ jobs:
       LLM_TIMEOUT_SECONDS: '120'
       FMR_TG_CACHE_PROBE_WAIT: '20'
     steps:
+    - name: Check shared traffic budget before maintenance
+      working-directory: ${{ github.workspace }}
+      shell: bash
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh initialize
     - uses: actions/checkout@v4
-    - name: Prepare isolated Python
+      with:
+        persist-credentials: false
+    - name: Check prepared release on the self-hosted runner
+      shell: bash
       run: |
-        python3 -m venv "$RUNNER_TEMP/fmr-cache-probe"
-        "$RUNNER_TEMP/fmr-cache-probe/bin/python" -m pip install -r requirements.txt
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     - name: Run fixed-post two-pass cache probe
       run: |
-        "$RUNNER_TEMP/fmr-cache-probe/bin/python" -u -m fmr_tg_scanner.cache_probe
+        python -u -m fmr_tg_scanner.cache_probe

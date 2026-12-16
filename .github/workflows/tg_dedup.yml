@@ -1,18 +1,13 @@
-name: TG · 链接去重报告
+name: TG · 原帖重复与跨设备引用报告
 'on':
   workflow_dispatch:
     inputs:
-      apply:
-        type: boolean
-        default: false
-        description: '执行去重（默认只出报告）'
       all:
         type: boolean
         default: false
         description: '导出全部合格+待清洗记录，供抓取链接'
 permissions:
   contents: read
-  actions: write
 jobs:
   dedup:
     if: github.ref == 'refs/heads/main'
@@ -23,25 +18,39 @@ jobs:
       FMR_CATALOGUE_STATE_DIR: ${{ vars.FMR_CATALOGUE_STATE_DIR || '/var/lib/findmyrom/catalogue-v3' }}
       FMR_TG_STATE_DIR: ${{ vars.FMR_TG_STATE_DIR || format('{0}/tg-v4', vars.FMR_CATALOGUE_STATE_DIR || '/var/lib/findmyrom/catalogue-v3') }}
     steps:
+    - name: Check shared traffic budget before maintenance
+      working-directory: ${{ github.workspace }}
+      if: runner.environment != 'github-hosted'
+      shell: bash
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh initialize
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
         path: dedup-code
+    - name: Check prepared release on the self-hosted runner
+      if: runner.environment != 'github-hosted'
+      shell: bash
+      run: |
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     - name: Prepare Python
+      if: runner.environment == 'github-hosted'
       run: |
         python3 -m venv "$RUNNER_TEMP/fmr-dedup-${GITHUB_RUN_ID}"
         printf '%s\n' "$RUNNER_TEMP/fmr-dedup-${GITHUB_RUN_ID}/bin" >> "$GITHUB_PATH"
     - name: Install dependencies
+      if: runner.environment == 'github-hosted'
       run: python -m pip install -r requirements.txt
-    - name: Report link duplicates
-      run: python -u -m fmr_ingest_stock.dedup_tg_links --output "$RUNNER_TEMP/tg_link_dedup.tsv" ${{ inputs.all && '--all' || '' }} ${{ inputs.apply && '--apply' || '' }}
+    - name: Report duplicate posts and cross-device references
+      run: python -u -m fmr_ingest_stock.dedup_tg_links --output "$RUNNER_TEMP/tg_link_dedup-${{ github.run_id }}-${{ github.run_attempt }}.tsv" ${{ inputs.all && '--all' || '' }}
     - name: Upload dedup report
-      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: tg-link-dedup
-        path: ${{ runner.temp }}/tg_link_dedup.tsv
-        if-no-files-found: warn
+        path: ${{ runner.temp }}/tg_link_dedup-${{ github.run_id }}-${{ github.run_attempt }}.tsv
+        if-no-files-found: error
     defaults:
       run:
         working-directory: dedup-code

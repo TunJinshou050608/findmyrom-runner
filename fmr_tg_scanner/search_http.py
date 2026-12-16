@@ -7,6 +7,7 @@ import time
 from urllib.parse import parse_qs,urlsplit,urljoin
 import zlib
 import httpx
+from .traffic import watch
 
 
 class WorkBudgetReached(RuntimeError):pass
@@ -57,6 +58,8 @@ class SearchHTTP:
             'Accept':'text/html,application/json,text/plain'})
         db.execute('CREATE TABLE IF NOT EXISTS tg_http_cache(url TEXT PRIMARY KEY,expires REAL,body BLOB)')
         db.execute('DELETE FROM tg_http_cache WHERE expires<?',(time.time(),))
+        self._traffic = watch(self.client, 'search')
+        self._traffic.__enter__()
     def get(self,url,*,ttl=3600,headers=None):
         metadata_url(url)
         old=self.db.query('SELECT body FROM tg_http_cache WHERE url=? AND expires>?',(url,time.time()))
@@ -109,4 +112,5 @@ class SearchHTTP:
                 if attempt==2:raise SearchTransportError(type(exc).__name__) from None
         raise SearchTransportError('Unavailable metadata')
     def close(self):
+        self._traffic.__exit__(None,None,None)
         if self.owned:self.client.close()

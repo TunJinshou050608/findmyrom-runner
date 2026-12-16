@@ -11,6 +11,8 @@ import sqlite3
 import time
 import traceback
 
+from fmr_core.traffic import TrafficLimit
+from .traffic import cycle as traffic_cycle, watch
 from .runtime_status import record_business_failure, record_business_success
 from .trial import atomic_json
 
@@ -122,7 +124,7 @@ def dispatch(workflow, inputs=None):
     import httpx
     token=os.environ.get('GH_WORKFLOW_TOKEN');repo=os.environ.get('GITHUB_REPOSITORY')
     if not token or not repo:return
-    with httpx.Client(timeout=30,trust_env=False) as client:
+    with httpx.Client(timeout=30,trust_env=False) as client, watch(client, 'dispatch'):
         r=client.post('https://api.github.com/repos/'+repo+'/actions/workflows/'+workflow+'/dispatches',
                       headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json'},
                       json={'ref':'main','inputs':inputs or {}})
@@ -136,32 +138,36 @@ def loop(root, role, worker=0, duration=6000, period=600):
         while time.monotonic()<deadline:
             started=time.monotonic()
             try:
-                if not (root/'initialized.json').exists():
-                    result={'status':'waiting_for_migration'}
-                elif role=='fetch':
-                    from .search_watch import produce
-                    os.environ['FMR_TG_CYCLE']=str(worker)+'-'+str(cycle)
-                    result=produce(root/'workers'/str(worker),shard=worker,shards=WORKERS)
-                    has_new=int(result.get('new_qualified_products') or 0)>0
-                    record_business_success(root,'fetch',worker=worker,has_new_items=has_new,summary={'status':result.get('status',result.get('activity','ok')),'new_qualified_products':result.get('new_qualified_products',0)})
-                else:
-                    v2_mode=os.getenv('FMR_TG_V2_CLEANER')=='true'
-                    if v2_mode:
-                        from .v2_cleaner import clean_v2_once
-                        result=clean_v2_once(
-                            root,
-                            queue_limit=int(os.getenv('FMR_TG_V2_QUEUE_LIMIT','200')),
-                            max_llm_calls=int(os.getenv('FMR_TG_CLEAN_MAX_CALLS','50')),
-                            backlog_limit=int(os.getenv('FMR_TG_V2_BACKLOG_LIMIT','0')),
-                        )
-                        has_new=int(result.get('outbox_new_operations') or 0)>0
-                        should_dispatch=has_new and os.getenv('FMR_TG_DISPATCH_PUBLISH')=='true'
+                with traffic_cycle(root, role, worker) as meter:
+                    if not (root/'initialized.json').exists():
+                        result={'status':'waiting_for_migration'}
+                    elif role=='fetch':
+                        from .search_watch import produce
+                        os.environ['FMR_TG_CYCLE']=str(worker)+'-'+str(cycle)
+                        result=produce(root/'workers'/str(worker),shard=worker,shards=WORKERS)
+                        meter.check()
+                        has_new=int(result.get('new_qualified_products') or 0)>0
+                        record_business_success(root,'fetch',worker=worker,has_new_items=has_new,summary={'status':result.get('status',result.get('activity','ok')),'new_qualified_products':result.get('new_qualified_products',0)})
                     else:
-                        result=clean_once(root)
-                        has_new=result.get('status')=='audit_ready'
-                        should_dispatch=has_new
-                    record_business_success(root,'clean',worker=None,has_new_items=has_new,summary={'status':result.get('status'),'outbox_new_operations':result.get('outbox_new_operations')})
-                    if should_dispatch:dispatch('catalogue_publish.yml',{'scope':'tg'})
+                        v2_mode=os.getenv('FMR_TG_V2_CLEANER')=='true'
+                        if v2_mode:
+                            from .v2_cleaner import clean_v2_once
+                            result=clean_v2_once(
+                                root,
+                                queue_limit=int(os.getenv('FMR_TG_V2_QUEUE_LIMIT','200')),
+                                max_llm_calls=int(os.getenv('FMR_TG_CLEAN_MAX_CALLS','50')),
+                                backlog_limit=int(os.getenv('FMR_TG_V2_BACKLOG_LIMIT','0')),
+                            )
+                            has_new=int(result.get('outbox_new_operations') or 0)>0
+                            should_dispatch=has_new and os.getenv('FMR_TG_DISPATCH_PUBLISH')=='true'
+                        else:
+                            result=clean_once(root)
+                            has_new=result.get('status')=='audit_ready'
+                            should_dispatch=has_new
+                        meter.check()
+                        if should_dispatch:dispatch('catalogue_publish.yml',{'scope':'tg'})
+                        record_business_success(root,'clean',worker=None,has_new_items=has_new,summary={'status':result.get('status'),'outbox_new_operations':result.get('outbox_new_operations')})
+                result = {**result, "traffic": meter.counters}
                 atomic_json(root/(role+'-'+str(worker)+'-latest.json'),{'at':time.time(),'worker':worker,'result':result})
                 print(json.dumps({'event':'local_TG_cycle','role':role,'worker':worker,'cycle':cycle,'status':result.get('status',result.get('activity'))}),flush=True)
             except Exception as exc:
@@ -169,7 +175,7 @@ def loop(root, role, worker=0, duration=6000, period=600):
                 record_business_failure(root,role,exc,worker=worker if role=='fetch' else None)
                 atomic_json(root/(role+'-'+str(worker)+'-error.json'),{'at':time.time(),'error':type(exc).__name__,'message':str(exc)[:300]})
                 print(json.dumps({'event':'local_TG_error','role':role,'worker':worker,'error':type(exc).__name__}),flush=True)
-                raise SystemExit(1) from exc
+                raise SystemExit(3 if isinstance(exc, TrafficLimit) else 1) from exc
             cycle+=1
             target=min(deadline,started+(30 if not (root/'initialized.json').exists() else period))
             while time.monotonic()<target:

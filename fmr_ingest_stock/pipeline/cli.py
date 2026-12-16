@@ -12,6 +12,7 @@ from fmr_core.d1_client import D1Client
 from fmr_ingest_stock.adapters import load_vendor_configs
 
 from .collector import run_collector
+from .traffic import TrafficLimit
 from .outbox import DEFAULT_OUTBOX_BATCH_SIZE
 from .publisher import get_pipeline_status, run_publisher
 
@@ -50,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--vendor", help="Single vendor ID (e.g. google).")
     group.add_argument("--bucket", type=int, help="Run all enabled vendors in schedule bucket 0..11.")
     group.add_argument("--all-enabled", action="store_true", help="Run all enabled vendors.")
+    collect_p.add_argument("--freshness-seconds", type=int, default=None,
+                           help="Only check due devices (continuous collector).")
     collect_p.add_argument("--verify-workers", type=int, default=None)
     collect_p.add_argument("--max-devices", type=int, default=None, help="Maximum devices to check per vendor run.")
     collect_p.add_argument("--max-seconds", type=int, default=None, help="Maximum wall-clock seconds for vendor collection.")
@@ -126,16 +129,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         results = []
         for vid in target_vendors:
-            res = run_collector(
-                vid,
-                state_dir=state_dir,
-                vendors_yaml_path=args.vendors_yaml,
-                verify_workers=args.verify_workers,
-                max_devices=args.max_devices,
-                resolve_dns=not args.no_dns_check,
-                outbox_batch_size=args.batch_size,
-                max_collect_seconds=args.max_seconds,
-            )
+            try:
+                res = run_collector(
+                    vid,
+                    state_dir=state_dir,
+                    vendors_yaml_path=args.vendors_yaml,
+                    verify_workers=args.verify_workers,
+                    max_devices=args.max_devices,
+                    freshness_seconds=args.freshness_seconds,
+                    resolve_dns=not args.no_dns_check,
+                    outbox_batch_size=args.batch_size,
+                    max_collect_seconds=args.max_seconds,
+                )
+            except TrafficLimit:
+                results.append({"vendor": vid, "status": "traffic_stopped"})
+                print(json.dumps({"command": "collect", "results": results}))
+                return 3
             results.append(res)
 
         output = {"command": "collect", "results": results}

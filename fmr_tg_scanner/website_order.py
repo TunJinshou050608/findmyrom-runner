@@ -9,6 +9,8 @@ from urllib.parse import urlsplit, unquote
 
 from bs4 import BeautifulSoup
 import httpx
+from fmr_core.traffic import TrafficLimit
+from .traffic import watch
 from .device_snapshot import SNAPSHOT_FILENAME, SNAPSHOT_SCHEMA_VERSION
 
 SITE = 'https://findmyrom.com'
@@ -95,7 +97,7 @@ def read_order(store, names, *, client=None, now=None):
         )
         try:
             def html(path):
-                with client.stream('GET', SITE + path) as response:
+                with watch(client, 'directory'), client.stream('GET', SITE + path) as response:
                     response.raise_for_status()
                     if response.headers.get('content-type', '').split(';')[0] != 'text/html':
                         raise ValueError('Website directory must be HTML')
@@ -120,6 +122,8 @@ def read_order(store, names, *, client=None, now=None):
             store.set_meta(KEY, cached)
             if backoff is not None:
                 store.set_meta(BACKOFF_KEY, None)
+        except TrafficLimit:
+            raise
         except Exception as exc:
             if not cached:
                 raise RuntimeError('Website order unavailable; no inferred-age fallback') from exc

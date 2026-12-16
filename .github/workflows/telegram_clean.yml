@@ -61,37 +61,35 @@ jobs:
       group: tg-local-cleaner
       cancel-in-progress: false
     steps:
+    - name: Verify shared traffic budget before checkout
+      working-directory: ${{ github.workspace }}
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh clean
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-        path: tg-code-${{ github.run_id }}
-    - name: Confirm local runner and prepare Python
-      run: |-
-        printf "Runner: %s; host: %s\n" "$RUNNER_NAME" "$(hostname)"
-        if [ -x /opt/fmr-tg-v2-venv/bin/python ]; then
-          printf '%s\n' "/opt/fmr-tg-v2-venv/bin" >> "$GITHUB_PATH"
-        else
-          python3 -m venv "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}"
-          printf '%s\n' "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}/bin" >> "$GITHUB_PATH"
-          python -m pip install -r requirements.txt
-        fi
-    - name: Audit local snapshots; request unified publisher only when a batch changes
+        path: tg-code-clean
+    - name: Confirm release compatibility
+      run: |
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
+    # The v1 ledger migration is a separate one-time operation. Never grant
+    # recurring cleaning jobs the publisher credentials, even after a restore.
+    - name: Audit local snapshots and stage changes locally
       id: clean
       env:
         GH_WORKFLOW_TOKEN: ${{ github.token }}
-        CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-        CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
-        CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
       run: python -u -m fmr_tg_scanner.local_runtime clean --state-dir "$FMR_TG_STATE_DIR" --duration "${{ inputs.duration || '600' }}"
     - name: Upload cleaning model usage report
-      if: always()
+      if: always() && steps.clean.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
         name: tg-clean-report-${{ github.run_id }}
         path: |
           ${{ env.FMR_TG_STATE_DIR }}/v2-clean-latest.json
-          ${{ env.FMR_TG_STATE_DIR }}/clean/audits/full-quality-*/report.json
+          ${{ env.FMR_TG_STATE_DIR }}/clean/audits/full-quality-${{ github.run_id }}/report.json
         if-no-files-found: warn
     - name: Continue the independent cleaner
       if: ${{ always() && !cancelled() && steps.clean.outcome == 'success' && (inputs.self_continue == 'true' || github.event_name == 'schedule') }}
@@ -122,6 +120,7 @@ jobs:
           echo "Cleaning queue has 0 pending items; stopping chain."
           exit 0
         fi
+        bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh clean
         echo "Cleaning queue still has ${PENDING} pending items; dispatching continuation."
         for attempt in 1 2 3; do
           if gh workflow run telegram_clean.yml --ref main \
@@ -140,4 +139,4 @@ jobs:
         exit 1
     defaults:
       run:
-        working-directory: tg-code-${{ github.run_id }}
+        working-directory: tg-code-clean

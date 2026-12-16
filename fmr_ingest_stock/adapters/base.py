@@ -24,6 +24,7 @@ from fmr_core.publish_spec import (
     ReleaseSpec,
     canonical_version_str,
 )
+from fmr_ingest_stock.cooldown import HostCooldown, retry_seconds
 from fmr_ingest_stock.cdn_rewriter import validate_official_download_url
 
 OFFICIAL_METADATA_HOSTS: frozenset[str] = frozenset(
@@ -348,6 +349,7 @@ class OfficialMetadataHTTP:
         timeout: float = 30.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         now_fn: Callable[[], int] | None = None,
+        cooldown: HostCooldown | None = None,
     ) -> None:
         if max_bytes <= 0 or max_bytes > MAX_METADATA_BYTES:
             raise ValueError(f"max_bytes must be in 1..{MAX_METADATA_BYTES}, got {max_bytes}")
@@ -356,6 +358,8 @@ class OfficialMetadataHTTP:
         self.max_retries = max(0, int(max_retries))
         self.max_redirects = max(0, int(max_redirects))
         self._sleep_fn = sleep_fn
+        self.cooldown = cooldown
+        self.limited_until = 0
         self._now_fn = now_fn or (lambda: int(time.time()))
 
         self._owns_client = client is None
@@ -556,6 +560,25 @@ class OfficialMetadataHTTP:
             ) from last_exc
         raise last_exc
 
+    def _check_limit(self, url: str, response: httpx.Response | None = None) -> None:
+        if self.cooldown is None:
+            return
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        if response is not None:
+            wait = retry_seconds(response.headers.get("retry-after", ""), self._now_fn())
+            self.cooldown.hold(host, max(900, wait or 0))
+        remaining = self.cooldown.remaining(host)
+        if remaining:
+            self.limited_until = max(self.limited_until, self._now_fn() + remaining)
+            if response is not None:
+                response.raise_for_status()
+            raise httpx.HTTPError("metadata host cooling down")
+
+    def check_complete(self) -> None:
+        # Optional adapter lookups may catch HTTP errors internally.
+        if self.limited_until:
+            raise httpx.HTTPError("incomplete metadata after rate limiting")
+
     def _execute_single_get(
         self,
         initial_url: str,
@@ -569,6 +592,7 @@ class OfficialMetadataHTTP:
         current_headers = dict(req_headers)
 
         for hop in range(self.max_redirects + 1):
+            self._check_limit(current_url)
             with self._client.stream(
                 "GET",
                 current_url,
@@ -611,6 +635,8 @@ class OfficialMetadataHTTP:
                         from_cache=True,
                     )
 
+                if status == 429:
+                    self._check_limit(current_url, resp)
                 if status in TRANSIENT_HTTP_STATUSES:
                     raise _TransientMetadataHTTPError(status, resp.request, resp)
 
@@ -739,6 +765,7 @@ class OfficialMetadataHTTP:
                 elif cur_json is not None:
                     stream_kwargs["json"] = cur_json
 
+            self._check_limit(current_url)
             with self._client.stream(method, current_url, **stream_kwargs) as resp:
                 status = resp.status_code
                 if status in (301, 302, 303, 307, 308):
@@ -765,6 +792,8 @@ class OfficialMetadataHTTP:
                     current_url = next_url
                     continue
 
+                if status == 429:
+                    self._check_limit(current_url, resp)
                 if status in TRANSIENT_HTTP_STATUSES:
                     raise _TransientMetadataHTTPError(status, resp.request, resp)
 

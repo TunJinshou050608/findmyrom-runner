@@ -39,15 +39,21 @@ jobs:
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
       FMR_TG_FOCUSED_VERSION: ${{ inputs.focused || 'true' }}
     steps:
+    - name: Check shared traffic budget before maintenance
+      working-directory: ${{ github.workspace }}
+      shell: bash
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh initialize
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
         path: reprocess-code
-    - name: Prepare Python
+    - name: Check prepared release on the self-hosted runner
+      shell: bash
       run: |
-        python3 -m venv "$RUNNER_TEMP/fmr-reprocess-${GITHUB_RUN_ID}"
-        printf '%s\n' "$RUNNER_TEMP/fmr-reprocess-${GITHUB_RUN_ID}/bin" >> "$GITHUB_PATH"
-    - run: python -m pip install -r requirements.txt
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     - name: Export original D1 messages
       run: python -u -m fmr_tg_scanner.reprocess --export-d1 --output "$RUNNER_TEMP/tg_reprocess_inputs.jsonl"
     - name: Re-extract and normalize

@@ -772,6 +772,16 @@ def _execute_publisher_locked(
     conn = _open_ledger_db(ledger_path)
     outbox = OutboxSpool(root)
 
+    def save_pause(exc: D1QuotaExceededError) -> dict[str, Any]:
+        if exc.rate_pause_seconds is None:
+            _set_state(conn, "blocked_until_utc_day", current_utc_day)
+            conn.commit()
+            return {"status": "paused_d1_quota"}
+        until = ts_clock() + exc.rate_pause_seconds
+        _set_state(conn, "rate_retry_at", str(until))
+        conn.commit()
+        return {"status": "paused_d1_rate_limit", "retry_at": until}
+
     start_utc_day = day_clock()
     current_utc_day = start_utc_day
     published_specs = 0
@@ -782,6 +792,17 @@ def _execute_publisher_locked(
     quarantined_4tuple_total = 0
 
     try:
+        retry_at = _get_state(conn, "rate_retry_at")
+        if retry_at is not None:
+            if ts_clock() < int(retry_at):
+                return {
+                    "status": "paused_d1_rate_limit", "retry_at": int(retry_at),
+                    "phase": "circuit_breaker", "utc_day": current_utc_day,
+                    "published_specs": 0, "skipped_unchanged": 0, "batches_committed": 0,
+                    "pending_files_remaining": len(outbox.list_pending()),
+                }
+            _delete_state(conn, "rate_retry_at")
+            conn.commit()
         # 1. Quota circuit breaker: 0 D1 calls if blocked for the current UTC day
         blocked_day = _get_state(conn, "blocked_until_utc_day")
         if blocked_day == current_utc_day:
@@ -826,10 +847,8 @@ def _execute_publisher_locked(
                     "pending_files_remaining": len(outbox.list_pending()),
                 }
             except D1QuotaExceededError as qe:
-                _set_state(conn, "blocked_until_utc_day", current_utc_day)
-                conn.commit()
                 return {
-                    "status": "paused_d1_quota",
+                    **save_pause(qe),
                     "phase": "bootstrap",
                     "utc_day": current_utc_day,
                     "bootstrapped_rows": bootstrapped_rows,
@@ -1114,10 +1133,8 @@ def _execute_publisher_locked(
 
             except D1QuotaExceededError as qe:
                 _finalize_pauses()
-                _set_state(conn, "blocked_until_utc_day", current_utc_day)
-                conn.commit()
                 return {
-                    "status": "paused_d1_quota",
+                    **save_pause(qe),
                     "phase": "publish",
                     "utc_day": current_utc_day,
                     "bootstrapped_rows": bootstrapped_rows,

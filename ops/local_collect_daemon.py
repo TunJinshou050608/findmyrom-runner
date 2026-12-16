@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -35,23 +36,33 @@ def load_enabled_vendors(vendors_yaml_path: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def did_batch_hit_cap(
-    *,
-    last_result: dict[str, Any] | None,
-    vendor_cfg: dict[str, Any] | None,
-    elapsed_seconds: float,
-) -> bool:
-    if vendor_cfg is not None:
-        max_collect_seconds = vendor_cfg.get("max_collect_seconds")
-        if max_collect_seconds is not None and elapsed_seconds >= float(max_collect_seconds):
-            return True
-    if not last_result:
-        return False
-    devices_discovered = int(last_result.get("devices_discovered") or 0)
-    devices_checked = int(last_result.get("devices_checked") or 0)
-    if devices_discovered > 0 and devices_checked < devices_discovered:
-        return True
-    return False
+def _vendor_refresh(config: dict[str, Any], requested: int) -> int:
+    interval = config.get("min_refresh_seconds", 0)
+    if type(interval) is not int or not 0 <= interval <= 604800:
+        raise ValueError("Invalid min_refresh_seconds")
+    return max(requested, interval)
+
+
+def _due_delay(db_path: Path, now_ts: int, freshness_seconds: int) -> int:
+    """Seconds until work is due. A missing, empty or unreadable DB needs a discovery pass."""
+    if not db_path.is_file():
+        return 0
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            due = conn.execute(
+                """
+                SELECT MIN(MAX(retry_at, CASE
+                    WHEN last_checked_at=0 THEN 0
+                    WHEN deferred_at IS NULL THEN last_checked_at + ?
+                    ELSE MIN(last_checked_at + ?, deferred_at) END))
+                FROM collector_schedule_v1
+                """,
+                (freshness_seconds, freshness_seconds),
+            ).fetchone()[0]
+    except sqlite3.Error:
+        # Existing databases acquire the scheduling view on the first pass.
+        return 0
+    return max(0, int(due or 0) - now_ts)
 
 
 def compute_vendor_sleep_seconds(
@@ -65,71 +76,87 @@ def compute_vendor_sleep_seconds(
     last_result: dict[str, Any] | None = None,
     vendor_cfg: dict[str, Any] | None = None,
     elapsed_seconds: float = 0.0,
+    stalled_passes: int = 0,
 ) -> int:
-    """Compute adaptive per-vendor sleep seconds after a collector pass."""
-    if last_rc != 0:
-        return min_sleep_seconds
+    """A batch cap describes its size, not whether the next device is due."""
+    floor = max(1, min_sleep_seconds)
+    ceiling = max(floor, max_sleep_seconds)
+    if last_rc != 0 or stalled_passes:
+        return min(ceiling, floor * 2 ** min(20, max(0, stalled_passes - 1)))
+    return max(floor, min(ceiling, _due_delay(db_path, now_ts, freshness_seconds)))
 
-    if did_batch_hit_cap(
-        last_result=last_result,
-        vendor_cfg=vendor_cfg,
-        elapsed_seconds=elapsed_seconds,
-    ):
-        return 0
 
-    if not db_path.is_file():
-        return 0
-
-    cutoff = now_ts - freshness_seconds
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+def _made_progress(db_path: Path, result: dict[str, Any] | None, started_at: int) -> bool:
+    """A valid scan advances last_checked_at even when no new firmware was found."""
+    if not result or result.get("status") != "ok":
+        return False
+    if result.get("spooled_specs"):
+        return True
+    if not result.get("devices_checked") or not db_path.is_file():
+        return False
     try:
-        row = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_devices,
-                COALESCE(
-                    SUM(CASE WHEN last_checked_at = 0 OR last_checked_at < ? THEN 1 ELSE 0 END),
-                    0
-                ) AS due_devices,
-                MIN(last_checked_at) AS oldest_checked_at
-            FROM collector_devices
-            """,
-            (cutoff,),
-        ).fetchone()
-        total_devices = int(row["total_devices"] or 0) if row is not None else 0
-        due_devices = int(row["due_devices"] or 0) if row is not None else 0
-        oldest_checked_at = (
-            int(row["oldest_checked_at"])
-            if row is not None and row["oldest_checked_at"] is not None
-            else None
-        )
-
-        if total_devices == 0:
-            return max_sleep_seconds
-        if due_devices > 0:
-            return 0
-
-        assert oldest_checked_at is not None
-        candidates = [oldest_checked_at + freshness_seconds]
-
-        deferred_row = conn.execute(
-            """
-            SELECT MIN(next_retry_at) AS next_retry_at
-            FROM collector_releases
-            WHERE verify_state = 'DEFERRED_VERIFY' AND next_retry_at > 0
-            """
-        ).fetchone()
-        if deferred_row is not None and deferred_row["next_retry_at"] is not None:
-            candidates.append(int(deferred_row["next_retry_at"]))
-
-        next_due_at = min(candidates)
-        raw_sleep = next_due_at - now_ts
-        return max(min_sleep_seconds, min(max_sleep_seconds, int(raw_sleep)))
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            return conn.execute(
+                "SELECT 1 FROM collector_devices WHERE last_checked_at >= ? LIMIT 1",
+                (started_at,),
+            ).fetchone() is not None
     except sqlite3.Error:
-        return min_sleep_seconds
-    finally:
-        conn.close()
+        return False
+
+
+def _record_pass(path: Path, started: int, *, finished: int | None = None,
+                 rc: int | None = None, result: dict[str, Any] | None = None) -> None:
+    """Last 24 UTC hours per vendor. Never copy stderr, URLs or free-form fields."""
+    hour = started // 3600
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        history = previous["hours"]
+        if not isinstance(history, dict):
+            history = {}
+    except (OSError, ValueError, TypeError, KeyError):
+        history = {}
+    history = {str(h): history[str(h)] for h in range(hour - 23, hour + 1)
+               if isinstance(history.get(str(h)), dict)}
+    totals = history.setdefault(str(hour), {})
+    latest = {"start": started}
+    counts = {"started": 1}
+    if finished is not None:
+        latest.update(end=finished, exit=rc)
+        counts = {"finished": 1, "nonzero": int(rc != 0), "missing_report": int(result is None),
+                  "traffic_stopped": int(bool(result and result.get("status") == "traffic_stopped"))}
+        for key in ("devices_discovered", "devices_checked", "device_fetch_errors", "spooled_specs"):
+            value = (result or {}).get(key)
+            if type(value) is int and value >= 0:
+                counts[key] = latest[key] = value
+    for key, value in counts.items():
+        old = totals.get(key)
+        totals[key] = (old if type(old) is int else 0) + value
+    try:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"latest": latest, "hours": history}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        print(f"WARNING: cannot save collector summary: {exc}", file=sys.stderr, flush=True)
+
+
+def _read_cooldown(path: Path, now: int, ceiling: int) -> tuple[int, int]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        remaining = min(ceiling, max(0, int(state["until"]) - now))
+        return remaining, max(0, min(21, int(state["stalled"])))
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0, 0
+
+
+def _save_cooldown(path: Path, until: int, stalled: int) -> None:
+    try:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"until": until, "stalled": stalled}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        print(f"WARNING: cannot save collector cooldown: {exc}", file=sys.stderr, flush=True)
 
 
 def _sha256_file(path: Path) -> str | None:
@@ -140,7 +167,7 @@ def _sha256_file(path: Path) -> str | None:
 
 def _sync_git_checkout(runner_dir: Path) -> bool:
     """Pull origin/main non-fatally; return True if daemon/venv files changed and restart is advised."""
-    if not (runner_dir / ".git").exists():
+    if os.environ.get("FMR_TRAFFIC_PIN") or not (runner_dir / ".git").exists():
         return False
 
     watched = (
@@ -210,6 +237,7 @@ def _run_vendor_once(
     vendors_yaml_path: Path,
     active_procs: dict[str, subprocess.Popen[str]],
     proc_lock: threading.Lock,
+    freshness_seconds: int | None = None,
 ) -> tuple[int, dict[str, Any] | None, float]:
     cmd = [
         python_bin,
@@ -223,6 +251,8 @@ def _run_vendor_once(
         "--state-dir",
         str(state_dir),
     ]
+    if freshness_seconds is not None:
+        cmd.extend(["--freshness-seconds", str(freshness_seconds)])
     started = time.monotonic()
     proc = subprocess.Popen(
         cmd,
@@ -321,18 +351,40 @@ def run_daemon(
         prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
 
         try:
-            def _worker(vendor: str, initial_cfg: dict[str, Any]) -> None:
+            def _worker(vendor: str) -> None:
                 db_path = state_dir / "collectors" / f"{vendor}.sqlite"
-                cfg = initial_cfg
+                floor = max(1, min_sleep_seconds)
+                ceiling = max(floor, max_sleep_seconds)
+                cooldown = state_dir / "locks" / f"collect-{vendor}.cooldown.json"
+                remaining, stalled = _read_cooldown(cooldown, clock(), ceiling)
+                if not once and remaining and stop_event.wait(timeout=remaining):
+                    return
                 while not stop_event.is_set():
                     try:
-                        latest = load_enabled_vendors(vendors_yaml_path)
-                        if vendor in latest:
-                            cfg = latest[vendor]
-                    except Exception:
-                        pass
+                        vendor_config = load_enabled_vendors(vendors_yaml_path).get(vendor)
+                        if vendor_config is None:
+                            return
+                        refresh = _vendor_refresh(vendor_config, freshness_seconds)
+                    except (OSError, ValueError, yaml.YAMLError):
+                        if once:
+                            with failures_lock:
+                                failures[vendor] = 1
+                            return
+                        stop_event.wait(timeout=ceiling)
+                        continue
 
-                    rc, parsed, elapsed = _run_vendor_once(
+                    if not once:
+                        # Recheck locally after a long sleep, including on service restart.
+                        delay = _due_delay(db_path, clock(), refresh)
+                        if delay:
+                            stop_event.wait(timeout=min(delay, ceiling))
+                            continue
+                        _save_cooldown(cooldown, clock() + floor, stalled)
+
+                    started_at = clock()
+                    summary = state_dir / "locks" / f"collect-{vendor}.summary.json"
+                    _record_pass(summary, started_at)
+                    rc, parsed, _ = _run_vendor_once(
                         vendor=vendor,
                         python_bin=py_bin,
                         runner_dir=runner_dir,
@@ -340,32 +392,41 @@ def run_daemon(
                         vendors_yaml_path=vendors_yaml_path,
                         active_procs=active_procs,
                         proc_lock=proc_lock,
+                        freshness_seconds=None if once else refresh,
                     )
+                    _record_pass(summary, started_at, finished=clock(), rc=rc, result=parsed)
                     if rc != 0:
                         with failures_lock:
                             failures[vendor] = rc
 
-                    if once or stop_event.is_set():
+                    if once:
                         break
 
+                    if rc == 0 and _made_progress(db_path, parsed, started_at):
+                        stalled = 0
+                    else:
+                        stalled = min(stalled + 1, 21)
                     sleep_sec = compute_vendor_sleep_seconds(
                         db_path,
                         now_ts=clock(),
-                        freshness_seconds=freshness_seconds,
+                        freshness_seconds=refresh,
                         min_sleep_seconds=min_sleep_seconds,
                         max_sleep_seconds=max_sleep_seconds,
                         last_rc=rc,
-                        last_result=parsed,
-                        vendor_cfg=cfg,
-                        elapsed_seconds=elapsed,
+                        stalled_passes=stalled,
                     )
-                    if sleep_sec > 0:
+                    if rc == 3 and parsed and parsed.get("status") == "traffic_stopped":
+                        # No repeated subprocess startups while the day's budget is exhausted.
+                        sleep_sec = 86400 - clock() % 86400
+                    _save_cooldown(cooldown, clock() + sleep_sec, stalled)
+                    if not stop_event.is_set():
                         print(
                             json.dumps(
                                 {
                                     "vendor": vendor,
                                     "status": "sleeping",
                                     "sleep_seconds": sleep_sec,
+                                    "stalled_passes": stalled,
                                 },
                                 separators=(",", ":"),
                                 sort_keys=True,
@@ -377,11 +438,11 @@ def run_daemon(
             threads = [
                 threading.Thread(
                     target=_worker,
-                    args=(vid, cfg),
+                    args=(vid,),
                     name=f"collect-{vid}",
                     daemon=False,
                 )
-                for vid, cfg in enabled_vendors.items()
+                for vid in enabled_vendors
             ]
             for t in threads:
                 t.start()
@@ -391,6 +452,10 @@ def run_daemon(
                     t.join()
                 return 1 if failures else 0
 
+            # An offline service still waits for shutdown; a zero interval
+            # must not turn the polling loop into a tight Git retry loop.
+            if git_pull_interval_seconds <= 0 or os.environ.get("FMR_TRAFFIC_PIN"):
+                stop_event.wait()
             last_git_sync = time.monotonic()
             while not stop_event.is_set():
                 if stop_event.wait(timeout=min(30.0, float(git_pull_interval_seconds))):

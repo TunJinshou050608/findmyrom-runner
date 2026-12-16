@@ -7,9 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import re
 from typing import Literal
-from urllib.parse import urljoin
+import time
+from fmr_ingest_stock.cooldown import HostCooldown, retry_seconds
+from urllib.parse import urljoin, urlsplit
 
 import httpx
+
+from fmr_ingest_stock.probe_headers import UncertainProbe, probe_size
 
 from fmr_ingest_stock.adapters.base import AdapterRelease
 from fmr_ingest_stock.cdn_rewriter import (
@@ -33,7 +37,6 @@ FORBIDDEN_CONTENT_TYPE_PREFIXES: tuple[str, ...] = (
 ZIP_MAGIC = b"PK\x03\x04"
 GZIP_MAGIC = b"\x1f\x8b"
 
-_RE_CONTENT_RANGE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _RE_FMR_RESOLVER_URL = re.compile(
     r"^https://findmyrom\.com/(?:stock/refresh|sony/bundles)/[0-9a-f]{64}$"
 )
@@ -89,20 +92,6 @@ def _expected_magic_for_package(package_type: str) -> bytes | None:
     return None
 
 
-def _extract_total_size(status_code: int, headers: httpx.Headers) -> int | None:
-    if status_code == 206:
-        cr = headers.get("content-range", "").strip()
-        m = _RE_CONTENT_RANGE.match(cr)
-        if m and m.group(3) != "*":
-            return int(m.group(3))
-        return None
-    if status_code == 200:
-        cl = headers.get("content-length", "").strip()
-        if cl.isdigit():
-            return int(cl)
-    return None
-
-
 def _extract_etag_md5(headers: httpx.Headers) -> str | None:
     raw_etag = headers.get("etag", "").strip()
     if not raw_etag:
@@ -115,13 +104,6 @@ def _extract_etag_md5(headers: httpx.Headers) -> str | None:
         raw_etag = raw_etag.strip('"').strip()
     if _RE_ETAG_MD5_HEX.fullmatch(raw_etag):
         return raw_etag.lower()
-    return None
-
-
-def _parse_retry_after_seconds(headers: httpx.Headers) -> int | None:
-    raw = headers.get("retry-after", "").strip()
-    if raw.isdigit():
-        return max(60, min(86400, int(raw)))
     return None
 
 
@@ -138,7 +120,9 @@ class RangeProbeVerifier:
         min_incremental_bytes: int = DEFAULT_MIN_INCREMENTAL_BYTES,
         max_redirects: int = 3,
         timeout: float = 20.0,
+        cooldown: HostCooldown | None = None,
     ) -> None:
+        self.cooldown = cooldown
         self.verify_workers = max(1, int(verify_workers))
         self.resolve_dns = bool(resolve_dns)
         self.min_full_bytes = int(min_full_bytes)
@@ -233,6 +217,12 @@ class RangeProbeVerifier:
         current_url = canonical_fast_url
         try:
             for hop in range(self.max_redirects + 1):
+                host = (urlsplit(current_url).hostname or "").rstrip(".").lower()
+                if self.cooldown is not None:
+                    remaining = self.cooldown.remaining(host)
+                    if remaining:
+                        return ProbeOutcome(status="DEFERRED_VERIFY", release=release,
+                                            reason="host_cooldown", retry_after_seconds=remaining)
                 with self._client.stream(
                     "GET",
                     current_url,
@@ -290,7 +280,12 @@ class RangeProbeVerifier:
                     if status == 429 or status == 408 or 500 <= status < 600:
                         backoff = compute_deferred_backoff(failure_count)
                         if status == 429:
-                            retry_after = _parse_retry_after_seconds(resp.headers)
+                            retry_after = retry_seconds(resp.headers.get("retry-after", ""),
+                                                        self.cooldown.clock() if self.cooldown else int(time.time()))
+                            if self.cooldown is not None:
+                                # A single stale package must not impose its personal
+                                # exponential backoff on unrelated packages.
+                                self.cooldown.hold(host, max(BASE_DEFERRED_BACKOFF_SECONDS, retry_after or 0))
                             if retry_after is not None:
                                 backoff = max(backoff, retry_after)
                         return ProbeOutcome(
@@ -320,14 +315,16 @@ class RangeProbeVerifier:
                             retry_after_seconds=DEAD_UPSTREAM_TTL_SECONDS,
                         )
 
-                    # Read strictly at most 64 bytes and immediately close stream!
-                    buf = bytearray()
-                    for chunk in resp.iter_bytes(chunk_size=64):
-                        need = 64 - len(buf)
-                        buf.extend(chunk[:need])
-                        if len(buf) >= 64:
-                            break
-                    head_bytes = bytes(buf)
+                    try:
+                        total_size = probe_size(status, resp.headers)
+                        head_bytes = next(resp.iter_bytes(chunk_size=64), b"")
+                        if len(head_bytes) < min(total_size, 64):
+                            raise UncertainProbe("incomplete_probe_prefix")
+                    except UncertainProbe as exc:
+                        return ProbeOutcome(
+                            status="DEFERRED_VERIFY", release=release, http_status=status,
+                            reason=str(exc), retry_after_seconds=compute_deferred_backoff(failure_count),
+                        )
 
                     expected_magic = _expected_magic_for_package(release.package_type)
                     if expected_magic is not None and not head_bytes.startswith(expected_magic):
@@ -336,16 +333,6 @@ class RangeProbeVerifier:
                             release=release,
                             http_status=status,
                             reason=f"bad_magic_for_{release.package_type}",
-                            retry_after_seconds=DEAD_UPSTREAM_TTL_SECONDS,
-                        )
-
-                    total_size = _extract_total_size(status, resp.headers)
-                    if total_size is None:
-                        return ProbeOutcome(
-                            status="DEAD_UPSTREAM",
-                            release=release,
-                            http_status=status,
-                            reason="missing_total_size_header",
                             retry_after_seconds=DEAD_UPSTREAM_TTL_SECONDS,
                         )
 

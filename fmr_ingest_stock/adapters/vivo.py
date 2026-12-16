@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import datetime
+import hashlib
+import json
+import sqlite3
+from collections.abc import Callable
 from pathlib import PurePosixPath
 import re
 from typing import Any
@@ -257,6 +261,70 @@ def _extract_version_from_filename(filename: str) -> str | None:
     return stem if re.fullmatch(r"[A-Za-z0-9_.-]{4,80}", stem) else None
 
 
+class PortalDirectory:
+    """Share parsed public model lists between batches under the collector lock."""
+
+    def __init__(self, db: sqlite3.Connection, clock: Callable[[], int], ttl: int | None):
+        self.db = db
+        self.clock = clock
+        self.ttl = min(1800, max(0, ttl or 0))
+        db.execute("""CREATE TABLE IF NOT EXISTS vivo_directory_v1 (
+            url TEXT PRIMARY KEY, seen INTEGER, expires INTEGER, payload TEXT, digest TEXT)""")
+        if not self.ttl:
+            db.execute("DELETE FROM vivo_directory_v1")
+        db.commit()
+
+    @staticmethod
+    def _digest(url, seen, expires, payload):
+        key = json.dumps([url, _VIVO_BROWSER_HEADERS, seen, expires, payload], sort_keys=True)
+        return hashlib.sha256(key.encode()).hexdigest()
+
+    @staticmethod
+    def _public(client):
+        return not (client.cookies or client.auth or "authorization" in client.headers or "cookie" in client.headers)
+
+    def read(self, url, client):
+        if not self.ttl:
+            return None
+        row = self.db.execute(
+            "SELECT seen, expires, payload, digest FROM vivo_directory_v1 WHERE url=?", (url,)
+        ).fetchone()
+        if row is None:
+            return None
+        seen, expires, payload, digest = row
+        now = self.clock()
+        if (self._public(client) and type(seen) is int and type(expires) is int
+                and seen <= now < min(expires, seen + self.ttl)
+                and isinstance(payload, str) and digest == self._digest(url, seen, expires, payload)):
+            return json.loads(payload)
+        self.db.execute("DELETE FROM vivo_directory_v1 WHERE url=?", (url,))
+        self.db.commit()
+        return None
+
+    def save(self, url, client, headers, models):
+        if (not self.ttl or not self._public(client)
+                or any(h in headers for h in ("set-cookie", "pragma", "expires"))
+                or headers.get("vary", "").strip().lower() not in ("", "accept-encoding")):
+            return
+        ttl = self.ttl
+        for item in headers.get("cache-control", "").lower().split(","):
+            directive = item.strip()
+            if directive in ("", "public"):
+                continue
+            if not re.fullmatch(r"max-age=[0-9]{1,10}", directive):
+                return
+            ttl = min(ttl, int(directive.split("=")[1]))
+        age = headers.get("age", "0")
+        if not re.fullmatch(r"[0-9]{1,10}", age) or int(age) >= ttl:
+            return
+        seen = self.clock()
+        expires = seen + ttl - int(age)
+        payload = json.dumps(models)
+        self.db.execute("INSERT OR REPLACE INTO vivo_directory_v1 VALUES (?, ?, ?, ?, ?)",
+                        (url, seen, expires, payload, self._digest(url, seen, expires, payload)))
+        self.db.commit()
+
+
 class VivoAdapter(VendorAdapter):
     """100% official vivo / iQOO stock firmware adapter."""
 
@@ -274,73 +342,87 @@ class VivoAdapter(VendorAdapter):
             raise ValueError("VivoAdapter requires at least one valid portal region code")
         self.regions = cleaned
 
-    def discover_devices(self, http: OfficialMetadataHTTP) -> list[AdapterDevice]:
+    @staticmethod
+    def _models(home_url: str, text: str) -> list[tuple[str, str, str]]:
+        models = []
+        soup = BeautifulSoup(text, "html.parser")
+        for anchor in soup.find_all("a", href=True):
+            raw_href = str(anchor.get("href") or "").strip()
+            if "upgradePackageData" not in raw_href:
+                continue
+            resolved_href = urljoin(home_url, raw_href)
+            parsed = urlsplit(resolved_href)
+            if parsed.hostname and parsed.hostname.lower() != "www.vivo.com":
+                continue
+            qs = parse_qs(parsed.query)
+            id_vals = qs.get("id") or []
+            model_id = (id_vals[0] if id_vals else "").strip()
+            if not model_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", model_id):
+                continue
+
+            raw_label = _RE_WHITESPACE.sub(" ", anchor.get_text(" ", strip=True)).strip()
+            if not raw_label:
+                raw_label = _RE_WHITESPACE.sub(
+                    " ",
+                    str(anchor.get("title") or anchor.get("data-model") or ""),
+                ).strip()
+            if not raw_label:
+                img = anchor.find("img", alt=True)
+                if img is not None:
+                    raw_label = _RE_WHITESPACE.sub(" ", str(img.get("alt") or "")).strip()
+            if not raw_label:
+                continue
+            if _RE_EXCLUDED_VIVO_ACCESSORY.search(raw_label):
+                continue
+
+            # Strip leading redundant "vivo " so regional portals group consistently
+            base_name = re.sub(r"^vivo\s+", "", raw_label, flags=re.IGNORECASE).strip()
+            slug_seed = _RE_SLUG_NON_ALNUM.sub("-", base_name or raw_label).strip("-").lower()
+            if not slug_seed:
+                continue
+            code = canonical_code("vivo", slug_seed)
+            if not code or code == "__global__":
+                continue
+
+            if re.match(r"^iqoo\b", base_name, re.IGNORECASE):
+                display_label = "iQOO" + base_name[4:]
+            else:
+                display_label = format_marketing_name(
+                    {
+                        "vendor": "vivo",
+                        "upstream_id": code,
+                        "codename": code,
+                        "name": f"vivo {base_name}",
+                    }
+                )
+
+            models.append((code, display_label or raw_label, model_id))
+        return models
+
+    def discover_devices(
+        self, http: OfficialMetadataHTTP, *, directory: PortalDirectory | None = None
+    ) -> list[AdapterDevice]:
         state_by_code: dict[str, dict[str, Any]] = {}
 
         for region in self.regions:
             portal_path = VIVO_PORTAL_LOCALE_PATHS.get(region, region)
             home_url = VIVO_HOME_URL_TEMPLATE.format(region=portal_path)
-            try:
-                resp = http.get(home_url, headers=_VIVO_BROWSER_HEADERS)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in (400, 403, 404, 410, 418, 451):
-                    continue
-                raise
+            models = directory.read(home_url, http.client) if directory else None
+            if not models:
+                try:
+                    resp = http.get(home_url, headers=_VIVO_BROWSER_HEADERS)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (400, 403, 404, 410, 418, 451):
+                        continue
+                    raise
+                models = self._models(home_url, resp.text)
+                if directory and models and resp.url == home_url and resp.status_code == 200 and not resp.from_cache:
+                    directory.save(home_url, http.client, resp.headers, models)
 
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for anchor in soup.find_all("a", href=True):
-                raw_href = str(anchor.get("href") or "").strip()
-                if "upgradePackageData" not in raw_href:
-                    continue
-                resolved_href = urljoin(home_url, raw_href)
-                parsed = urlsplit(resolved_href)
-                if parsed.hostname and parsed.hostname.lower() != "www.vivo.com":
-                    continue
-                qs = parse_qs(parsed.query)
-                id_vals = qs.get("id") or []
-                model_id = (id_vals[0] if id_vals else "").strip()
-                if not model_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", model_id):
-                    continue
-
-                raw_label = _RE_WHITESPACE.sub(" ", anchor.get_text(" ", strip=True)).strip()
-                if not raw_label:
-                    raw_label = _RE_WHITESPACE.sub(
-                        " ",
-                        str(anchor.get("title") or anchor.get("data-model") or ""),
-                    ).strip()
-                if not raw_label:
-                    img = anchor.find("img", alt=True)
-                    if img is not None:
-                        raw_label = _RE_WHITESPACE.sub(" ", str(img.get("alt") or "")).strip()
-                if not raw_label:
-                    continue
-                if _RE_EXCLUDED_VIVO_ACCESSORY.search(raw_label):
-                    continue
-
-                # Strip leading redundant "vivo " so regional portals group consistently
-                base_name = re.sub(r"^vivo\s+", "", raw_label, flags=re.IGNORECASE).strip()
-                slug_seed = _RE_SLUG_NON_ALNUM.sub("-", base_name or raw_label).strip("-").lower()
-                if not slug_seed:
-                    continue
-                code = canonical_code("vivo", slug_seed)
-                if not code or code == "__global__":
-                    continue
-
-                if re.match(r"^iqoo\b", base_name, re.IGNORECASE):
-                    display_label = "iQOO" + base_name[4:]
-                else:
-                    display_label = format_marketing_name(
-                        {
-                            "vendor": "vivo",
-                            "upstream_id": code,
-                            "codename": code,
-                            "name": f"vivo {base_name}",
-                        }
-                    )
-
+            for code, label, model_id in models:
                 if code not in state_by_code:
                     state_by_code[code] = {
-                        "marketing_name": display_label or raw_label,
+                        "marketing_name": label,
                         "region_model_ids": {region: model_id},
                         "targets": [{"region": region, "model_id": model_id}],
                     }

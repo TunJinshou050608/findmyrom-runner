@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import ExitStack
+from pathlib import Path
+from fmr_core.traffic import TrafficLimit, TrafficMeter
 import hashlib
 import html
 import json
@@ -13,6 +16,8 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+
+from fmr_ingest_stock.probe_headers import UncertainProbe, probe_size
 
 from fmr_core import download_health_schema, firmware_metadata_schema
 from fmr_core.crypto import generate_public_token, sign_firmware
@@ -35,7 +40,6 @@ ZIP_MAGIC = b"PK\x03\x04"
 ZIP_EMPTY_MAGIC = b"PK\x05\x06"
 OZIP_MAGIC = b"OPPOENCRYPT!"
 GZIP_MAGIC = b"\x1f\x8b"
-_RE_CONTENT_RANGE = re.compile(r"^bytes\s+\d+-\d+/(\d+|\*)$", re.IGNORECASE)
 _RE_REFRESH_URL = re.compile(r"^https://findmyrom\.com/stock/refresh/([0-9a-f]{64})$")
 _OPLUS_BROWSER_HOST_REWRITE = {
     "gauss-componentotacostmanual-cn.allawnfs.com": "gauss-opexcostmanual-cn.allawnfs.com",
@@ -55,23 +59,9 @@ class RunnerProbeResult:
     final_host: str
 
 
-def _parse_total_size(status_code: int, headers: httpx.Headers) -> int | None:
-    if status_code == 206:
-        cr = headers.get("content-range", "").strip()
-        m = _RE_CONTENT_RANGE.match(cr)
-        if m and m.group(1) != "*":
-            return int(m.group(1))
-        return None
-    if status_code == 200:
-        cl = headers.get("content-length", "").strip()
-        if cl.isdigit():
-            return int(cl)
-    return None
-
-
 def _valid_magic(head: bytes, package_type: str, pathname: str) -> bool:
     if len(head) < 4:
-        return True
+        return False
     pkg = package_type.strip().lower()
     path = pathname.strip().lower()
     if pkg.endswith("_ozip") or path.endswith(".ozip"):
@@ -112,8 +102,9 @@ def probe_url_off_cf(
             with client.stream(
                 "GET",
                 current,
+                follow_redirects=False,
                 headers={
-                    "Range": "bytes=0-65535",
+                    "Range": "bytes=0-63",
                     "Accept-Encoding": "identity",
                     "User-Agent": "Mozilla/5.0 (Linux; Android 14) FindMyROM-RunnerVerifier/1.0",
                 },
@@ -142,22 +133,23 @@ def probe_url_off_cf(
                 if any(ctype.startswith(prefix) for prefix in FORBIDDEN_CONTENT_TYPES):
                     return RunnerProbeResult("soft_html", status, f"soft_html:{ctype}", host)
 
-                total_size = _parse_total_size(status, resp.headers)
+                try:
+                    total_size = probe_size(status, resp.headers)
+                except UncertainProbe as exc:
+                    return RunnerProbeResult("http_error", status, str(exc), host)
                 min_bytes = 1024 if token.startswith("tl_") else 1048576
-                if total_size is not None and total_size < min_bytes:
+                if total_size < min_bytes:
                     return RunnerProbeResult("small_body", status, f"small_body:{total_size}", host)
 
-                buf = bytearray()
-                for chunk in resp.iter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) >= 65536:
-                        break
-                head = bytes(buf[:16])
-                if not head:
-                    return RunnerProbeResult("small_body", status, "empty_body", host)
+                # All known signatures fit in 16 bytes. Stop even if Range was ignored.
+                head = next(resp.iter_bytes(chunk_size=16), b"")
+                if len(head) < 16:
+                    return RunnerProbeResult("http_error", status, "incomplete_probe_prefix", host)
                 if token.startswith("fw_") and not _valid_magic(head, package_type, urlsplit(current).path):
                     return RunnerProbeResult("bad_magic", status, "bad_magic", host)
                 return RunnerProbeResult("ok", status, "ok", host)
+        except TrafficLimit:
+            raise
         except httpx.TimeoutException:
             return RunnerProbeResult("timeout", 0, "timeout", (urlsplit(current).hostname or "").lower())
         except Exception as exc:
@@ -598,6 +590,7 @@ def _attempt_auto_heal_firmware(
     resolve_dns: bool,
     now_sec: int,
     summary: dict[str, Any],
+    traffic: TrafficMeter | None = None,
 ) -> bool:
     if private_key_hex:
         healed_url = _attempt_static_sanitize_heal(
@@ -627,8 +620,12 @@ def _attempt_auto_heal_firmware(
                     adapter = get_adapter(brand_id)
                 http = OfficialMetadataHTTP(client=client)
                 releases = adapter.fetch_releases(adapter_device, http)
+            except TrafficLimit:
+                raise
             except Exception:
                 releases = []
+            if traffic:
+                traffic.check()
 
             verified: list[Any] = []
             for rel in releases:
@@ -854,12 +851,20 @@ def run_health_review(
         "skipped": [],
     }
 
-    try:
+    with ExitStack() as resources:
+        if owns_client:
+            resources.callback(http.close)
+        traffic = None
+        if "FMR_TRAFFIC_DIR" in os.environ or "FMR_TRAFFIC_PIN" in os.environ:
+            traffic = resources.enter_context(TrafficMeter(Path(os.environ["FMR_TRAFFIC_DIR"]), "health"))
+            resources.enter_context(traffic.watch(http, "combined"))
         for row in rows:
             token = str(row["public_token"])
             line = str(row["line"] or "1")
             brand_id = str(row["brand_id"] or "other")
             res, pkg_type = _probe_row(db, http, row, resolve_dns=resolve_dns)
+            if traffic:
+                traffic.check()
             if res is None:
                 summary["skipped"].append({"token": token, "reason": "unresolvable_or_stream"})
                 db.execute(
@@ -887,6 +892,7 @@ def run_health_review(
                     resolve_dns=resolve_dns,
                     now_sec=now_sec,
                     summary=summary,
+                    traffic=traffic,
                 ):
                     continue
                 if token.startswith("fw_"):
@@ -992,9 +998,6 @@ def run_health_review(
                     (now_sec, f"deferred:{res.outcome}", now_sec, token, line),
                 )
                 summary["skipped"].append({"token": token, "reason": res.reason})
-    finally:
-        if owns_client:
-            http.close()
 
     return summary
 

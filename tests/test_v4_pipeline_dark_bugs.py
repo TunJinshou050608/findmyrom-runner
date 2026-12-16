@@ -1224,6 +1224,51 @@ def test_publisher_utc_day_rollover_pauses_cleanly_without_blocking_new_day(
         roll_db.close()
 
 
+@pytest.mark.parametrize("phase", ["bootstrap", "publish"])
+def test_temporary_rate_limit_preserves_queue_and_resumes(tmp_path: Path, phase: str) -> None:
+    d1_path = tmp_path / "d1.sqlite"
+    _init_d1_sqlite(d1_path).close()
+    state = tmp_path / "state"
+    spool = OutboxSpool(state)
+    spool.enqueue_specs("google", _make_google_specs(2), batch_size=10)
+    now = [1800000000]
+    calls = []
+
+    class Limited(D1Client):
+        def check(self, operation):
+            calls.append(operation)
+            if operation == phase and calls.count(operation) == 1:
+                raise D1QuotaExceededError("temporary", status_code=429, rate_pause_seconds=720)
+
+        def query(self, *args, **kwargs):
+            self.check("bootstrap")
+            return super().query(*args, **kwargs)
+
+        def execute_batch(self, *args, **kwargs):
+            self.check("publish")
+            return super().execute_batch(*args, **kwargs)
+
+    db = Limited(local_sqlite_path=str(d1_path))
+    def publish():
+        return run_publisher(state_dir=state, db=db, private_key_hex=TEST_PRIVATE_KEY_HEX,
+                             now_fn=lambda: now[0], utc_day_fn=lambda: "2027-01-15")
+    try:
+        first = publish()
+        assert first["status"] == "paused_d1_rate_limit"
+        assert first["phase"] == phase
+        assert first["retry_at"] == now[0] + 720
+        count = len(calls)
+        now[0] += 719
+        assert publish()["phase"] == "circuit_breaker"
+        assert len(calls) == count
+        assert len(spool.read_specs(spool.list_pending()[0])) == 2
+        now[0] += 1
+        assert publish()["published_specs"] == 2
+        assert not spool.list_pending()
+    finally:
+        db.close()
+
+
 def test_publisher_stops_before_utc_midnight_window(tmp_path: Path) -> None:
     import datetime as dt
 

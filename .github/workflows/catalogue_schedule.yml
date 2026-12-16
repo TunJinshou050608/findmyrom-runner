@@ -25,34 +25,29 @@ jobs:
       vendors: ${{ steps.select.outputs.vendors }}
       has_vendors: ${{ steps.select.outputs.has_vendors }}
     steps:
+    - name: Check shared budget before self-hosted checkout
+      if: runner.environment != 'github-hosted'
+      shell: bash
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh stock
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-    - name: Prepare shared or isolated Python environment
+    - name: Check prepared release on the metadata host
+      if: runner.environment != 'github-hosted'
+      shell: bash
+      run: |
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
+    - name: Prepare isolated Python environment on GitHub-hosted runners
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: |
         set -euo pipefail
-        REQ_HASH="$(sha256sum requirements.txt | cut -c1-16)"
-        if [ -d /opt/fmr-venvs ] && [ -w /opt/fmr-venvs ]; then
-          VENV_DIR="/opt/fmr-venvs/$REQ_HASH"
-          if [ ! -x "$VENV_DIR/bin/python" ]; then
-            (
-              flock -x 9
-              if [ ! -x "$VENV_DIR/bin/python" ]; then
-                TMP_VENV="$(mktemp -d "/opt/fmr-venvs/.tmp-${REQ_HASH}-XXXXXX")"
-                trap 'rm -rf "$TMP_VENV"' EXIT
-                python3 -m venv "$TMP_VENV"
-                "$TMP_VENV/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
-                mv "$TMP_VENV" "$VENV_DIR"
-                trap - EXIT
-              fi
-            ) 9>/opt/fmr-venvs/.lock
-          fi
-        else
-          VENV_DIR="$RUNNER_TEMP/fmr-venv-${GITHUB_RUN_ID}"
-          python3 -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
-        fi
+        VENV_DIR="$RUNNER_TEMP/fmr-venv-${GITHUB_RUN_ID}"
+        python3 -m venv "$VENV_DIR"
+        "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
         printf '%s\n' "$VENV_DIR/bin" >> "$GITHUB_PATH"
     - name: Select enabled stock vendors for current bucket
       id: select
@@ -89,7 +84,7 @@ jobs:
             handle.write(f"has_vendors={'true' if selected else 'false'}\n")
         PY
     - name: Clean fallback isolated runtime
-      if: always()
+      if: always() && runner.environment == 'github-hosted'
       shell: bash
       run: rm -rf -- "$RUNNER_TEMP/fmr-venv-${GITHUB_RUN_ID}"
   collect:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -22,9 +23,12 @@ from fmr_ingest_stock.adapters import (
     load_vendor_configs,
 )
 from fmr_ingest_stock.adapters.base import HTTP_CACHE_SCHEMA_SQL
+from fmr_ingest_stock.adapters.vivo import PortalDirectory, VivoAdapter
 
+from fmr_ingest_stock.cooldown import HostCooldown
 from .locks import LockBusyError, acquire_file_lock
 from .outbox import DEFAULT_OUTBOX_BATCH_SIZE, OutboxSpool
+from .traffic import StockTraffic
 from .verifier import (
     DEAD_UPSTREAM_TTL_SECONDS,
     DEFAULT_MIN_FULL_BYTES,
@@ -35,6 +39,10 @@ from .verifier import (
 COLLECTOR_SCHEMA_SQL = (
     HTTP_CACHE_SCHEMA_SQL
     + """
+CREATE TABLE IF NOT EXISTS collector_host_cooldowns (
+    host TEXT PRIMARY KEY,
+    retry_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS collector_devices (
     codename TEXT PRIMARY KEY,
     brand_id TEXT NOT NULL,
@@ -105,6 +113,28 @@ def _open_collector_db(db_path: Path) -> sqlite3.Connection:
     }
     if "verified_checksum" not in rel_cols:
         conn.execute("ALTER TABLE collector_releases ADD COLUMN verified_checksum TEXT")
+    # Local scheduling only. Keep success timestamps untouched on HTTP failure.
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS collector_fetch_failures (
+            codename TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL,
+            last_attempt_at INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS collector_deferred_by_device
+            ON collector_releases(device_codename, next_retry_at)
+            WHERE verify_state='DEFERRED_VERIFY';
+        CREATE VIEW IF NOT EXISTS collector_schedule_v1 AS
+        SELECT d.codename, d.last_checked_at,
+               MAX(d.last_checked_at, COALESCE(f.last_attempt_at, 0)) AS last_attempt,
+               COALESCE(f.retry_at, 0) AS retry_at,
+               (SELECT MIN(r.next_retry_at) FROM collector_releases r
+                WHERE r.device_codename=d.codename AND r.verify_state='DEFERRED_VERIFY'
+                  AND r.next_retry_at > d.last_checked_at) AS deferred_at
+        FROM collector_devices d
+        LEFT JOIN collector_fetch_failures f ON f.codename=d.codename
+        WHERE d.updated_at=(SELECT MAX(updated_at) FROM collector_devices);
+    """)
     conn.commit()
     return conn
 
@@ -132,6 +162,7 @@ def run_collector(
     outbox_batch_size: int = DEFAULT_OUTBOX_BATCH_SIZE,
     max_collect_seconds: int | None = None,
     allow_disabled: bool = False,
+    freshness_seconds: int | None = None,
     now_fn: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Run an isolated per-vendor collection & Range verification pass into Outbox."""
@@ -141,6 +172,9 @@ def run_collector(
 
     configs = load_vendor_configs(vendors_yaml_path)
     cfg = configs.get(vendor_key)
+    # Scheduled checks respect the vendor floor. Explicit manual runs keep their semantics.
+    if freshness_seconds is not None and cfg is not None:
+        freshness_seconds = max(freshness_seconds, cfg.min_refresh_seconds)
     if cfg is not None and not cfg.enabled and not allow_disabled and adapter is None:
         return {
             "vendor": vendor_key,
@@ -186,6 +220,7 @@ def run_collector(
                 outbox_batch_size=outbox_batch_size,
                 max_collect_seconds=effective_deadline_sec,
                 clock=clock,
+                freshness_seconds=freshness_seconds,
             )
     except LockBusyError:
         return {
@@ -214,6 +249,7 @@ def _execute_collector_locked(
     outbox_batch_size: int,
     max_collect_seconds: int,
     clock: Callable[[], int],
+    freshness_seconds: int | None,
 ) -> dict[str, Any]:
     started_monotonic = time.monotonic()
     deadline_monotonic = started_monotonic + max(1, int(max_collect_seconds))
@@ -223,22 +259,45 @@ def _execute_collector_locked(
     http_cache_conn = _open_http_cache_db(db_path)
     outbox = OutboxSpool(root)
 
+    cooldown = HostCooldown(clock, {})
+
+    def save_cooldowns() -> None:
+        for host, deadline in cooldown.drain().items():
+            conn.execute("""INSERT INTO collector_host_cooldowns VALUES (?,?)
+                         ON CONFLICT(host) DO UPDATE SET retry_at=MAX(retry_at,excluded.retry_at)""",
+                         (host,deadline))
+
     try:
+        conn.execute("DELETE FROM collector_host_cooldowns WHERE retry_at<=?", (clock(),))
+        conn.commit()
+        cooldown.deadlines.update(dict(conn.execute("SELECT host,retry_at FROM collector_host_cooldowns")))
         with (
             OfficialMetadataHTTP(
                 client=metadata_client,
+                cooldown=cooldown,
                 cache_conn=http_cache_conn,
                 now_fn=clock,
                 sleep_fn=lambda _: None if metadata_client is not None else time.sleep(_),
             ) as http,
             RangeProbeVerifier(
                 client=range_client,
+                cooldown=cooldown,
                 verify_workers=verify_workers,
                 resolve_dns=resolve_dns,
                 min_full_bytes=min_full_bytes,
             ) as verifier,
+            StockTraffic(root, vendor_key) as traffic,
+            traffic.watch(http.client, "metadata" if http.client is not verifier._client else "combined"),
+            (traffic.watch(verifier._client, "range") if http.client is not verifier._client
+             else nullcontext()),
         ):
-            devices = adapter.discover_devices(http)
+            if vendor_key == "vivo" and type(adapter) is VivoAdapter:
+                directory = PortalDirectory(http_cache_conn, clock, freshness_seconds)
+                devices = adapter.discover_devices(http, directory=directory)
+            else:
+                devices = adapter.discover_devices(http)
+            traffic.check()
+            http.check_complete()
             prior_last_checked_at: dict[str, int] = {
                 str(r["codename"]): int(r["last_checked_at"] or 0)
                 for r in conn.execute(
@@ -276,10 +335,29 @@ def _execute_collector_locked(
                 )
             conn.commit()
 
+            failed_devices = {
+                r["codename"] for r in conn.execute("SELECT codename FROM collector_fetch_failures")
+            }
+            discovered = len(devices)
+            order = prior_last_checked_at
+            if freshness_seconds is not None:
+                # Apply eligibility before the batch cap. A failed device rotates
+                # behind never-attempted peers even when its retry has expired.
+                order = {
+                    row["codename"]: row["last_attempt"]
+                    for row in conn.execute(
+                        """SELECT codename, last_attempt FROM collector_schedule_v1
+                           WHERE retry_at <= ? AND (last_checked_at=0 OR
+                              last_checked_at + ? <= ? OR deferred_at <= ?)""",
+                        (now_ts, freshness_seconds, now_ts, now_ts),
+                    )
+                }
+                devices = [d for d in devices if d.codename in order]
+
             devices = sorted(
                 devices,
                 key=lambda d: (
-                    prior_last_checked_at.get(d.codename, 0),
+                    order.get(d.codename, 0),
                     int((d.vendor_meta or {}).get("collect_priority", 1000)),
                     d.codename,
                 ),
@@ -299,6 +377,7 @@ def _execute_collector_locked(
             probed_verified = 0
             probed_dead = 0
             probed_deferred = 0
+            skipped_host_cooldown = 0
             skipped_cached_probe = 0
             skipped_backoff = 0
             unchanged_not_spooled = 0
@@ -361,12 +440,35 @@ def _execute_collector_locked(
 
                 devices_checked += 1
                 try:
-                    dev_releases = adapter.fetch_releases(dev, http)
+                    http.limited_until = 0
+                    dev_releases = list(adapter.fetch_releases(dev, http))
+                    traffic.check()
+                    http.check_complete()
                 except httpx.HTTPError:
+                    traffic.check()
+                    save_cooldowns()
                     device_fetch_errors += 1
+                    if freshness_seconds is not None:
+                        failed_at = clock()
+                        conn.execute(
+                            """INSERT INTO collector_fetch_failures
+                               (codename,attempts,last_attempt_at,retry_at)
+                               VALUES (?,1,?,? + 60)
+                               ON CONFLICT(codename) DO UPDATE SET
+                                 attempts=MIN(6, attempts+1),
+                                 last_attempt_at=excluded.last_attempt_at,
+                                 retry_at=excluded.last_attempt_at + MIN(1800, 60 << attempts)""",
+                            (dev.codename, failed_at, failed_at),
+                        )
+                        if http.limited_until:
+                            conn.execute("""UPDATE collector_fetch_failures SET retry_at=MAX(retry_at,?)
+                                         WHERE codename=?""",(http.limited_until,dev.codename))
                     if conn.in_transaction:
                         conn.commit()
                     continue
+                if dev.codename in failed_devices:
+                    conn.execute("DELETE FROM collector_fetch_failures WHERE codename=?", (dev.codename,))
+                    conn.commit()
                 dev_candidates: list[AdapterRelease] = []
 
                 for rel in dev_releases:
@@ -488,12 +590,14 @@ def _execute_collector_locked(
                     resolved_items: list[tuple[AdapterRelease, int, str | None]] = []
                     for rel, prev_failures, last_spooled in chunk:
                         resolved_rel = adapter.resolve_delivery(rel, http)
+                        http.check_complete()
                         resolved_items.append((resolved_rel, prev_failures, last_spooled))
 
                     outcomes = verifier.verify_batch(
                         dev.brand_id,
                         [(rel_item, failures) for rel_item, failures, _ in resolved_items],
                     )
+                    save_cooldowns()
                     now_ts = clock()
                     for (orig_rel, prev_failures, last_spooled), outcome in zip(
                         resolved_items, outcomes
@@ -622,8 +726,12 @@ def _execute_collector_locked(
                                 "updated_at": now_ts,
                             }
                         else:
-                            probed_deferred += 1
-                            new_failures = prev_failures + 1
+                            if outcome.reason == "host_cooldown":
+                                skipped_host_cooldown += 1
+                                new_failures = prev_failures
+                            else:
+                                probed_deferred += 1
+                                new_failures = prev_failures + 1
                             backoff = outcome.retry_after_seconds or compute_deferred_backoff(
                                 prev_failures
                             )
@@ -718,7 +826,8 @@ def _execute_collector_locked(
             return {
                 "vendor": vendor_key,
                 "status": "ok",
-                "devices_discovered": len(devices),
+                "traffic": traffic.counters,
+                "devices_discovered": discovered,
                 "devices_checked": devices_checked,
                 "device_fetch_errors": device_fetch_errors,
                 "releases_seen": total_raw_releases,
@@ -727,6 +836,7 @@ def _execute_collector_locked(
                 "probed_verified": probed_verified,
                 "probed_dead": probed_dead,
                 "probed_deferred": probed_deferred,
+                "skipped_host_cooldown": skipped_host_cooldown,
                 "skipped_cached_probe": skipped_cached_probe,
                 "skipped_backoff": skipped_backoff,
                 "unchanged_not_spooled": unchanged_not_spooled,
@@ -734,8 +844,14 @@ def _execute_collector_locked(
                 "outbox_files_created": total_outbox_files_created,
             }
     finally:
-        http_cache_conn.close()
-        conn.close()
+        try:
+            http_cache_conn.close()
+            # A failed discovery must retain rate limits without committing partial work.
+            conn.rollback()
+            save_cooldowns()
+            conn.commit()
+        finally:
+            conn.close()
 
 
 __all__ = ["COLLECTOR_SCHEMA_SQL", "run_collector"]

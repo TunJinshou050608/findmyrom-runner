@@ -11,6 +11,8 @@ import os
 import re
 import sqlite3
 import time
+import math
+from email.utils import parsedate_to_datetime
 from typing import Any, Sequence
 
 import requests
@@ -69,6 +71,7 @@ class D1QuotaExceededError(D1BatchError):
         executed_chunks: int = 0,
         total_changes: int = 0,
         *,
+        rate_pause_seconds: int | None = None,
         status_code: int | None = None,
         error_codes: Sequence[int] = (),
     ) -> None:
@@ -80,6 +83,7 @@ class D1QuotaExceededError(D1BatchError):
             executed_chunks=executed_chunks,
             total_changes=total_changes,
         )
+        self.rate_pause_seconds = rate_pause_seconds
         self.status_code = status_code
         self.error_codes = tuple(int(c) for c in error_codes)
 
@@ -140,8 +144,13 @@ def _extract_response_details(resp: Any) -> tuple[int | None, str, tuple[int, ..
             if isinstance(ra_val, (int, float)) and not isinstance(ra_val, bool):
                 retry_after = float(ra_val)
             elif isinstance(ra_val, str) and ra_val.strip():
-                retry_after = float(ra_val.strip())
-        except (ValueError, TypeError):
+                try:
+                    retry_after = float(ra_val.strip())
+                except ValueError:
+                    retry_after = parsedate_to_datetime(ra_val.strip()).timestamp() - time.time()
+            if retry_after is not None and not math.isfinite(retry_after):
+                retry_after = None
+        except (ValueError, TypeError, OverflowError, OSError):
             retry_after = None
 
     return status_code, " ".join(parts), tuple(codes), retry_after
@@ -739,6 +748,7 @@ class D1Client:
                     error=qe.error if qe.error is not None else str(qe),
                     executed_chunks=chunk_idx,
                     total_changes=total_changes,
+                    rate_pause_seconds=qe.rate_pause_seconds,
                     status_code=qe.status_code,
                     error_codes=qe.error_codes,
                 ) from qe
@@ -979,6 +989,7 @@ class D1Client:
                         failed_sql=sql_hint,
                         error=body_text or str(http_err),
                         status_code=429,
+                        rate_pause_seconds=max(60, math.ceil(retry_after)) if retry_after is not None else 300,
                         error_codes=codes,
                     ) from http_err
 

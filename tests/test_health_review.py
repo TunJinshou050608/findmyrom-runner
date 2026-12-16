@@ -77,7 +77,7 @@ def _seed_db(tmp_path: Path) -> D1Client:
 
 def test_runner_health_review_3way_self_healing(tmp_path: Path) -> None:
     db = _seed_db(tmp_path)
-    zip_head = b"PK\x03\x04" + b"\x00" * 128
+    zip_head = b"PK\x03\x04" + b"\x00" * 60
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -89,7 +89,7 @@ def test_runner_health_review_3way_self_healing(tmp_path: Path) -> None:
                 content=zip_head,
                 headers={
                     "Content-Type": "application/zip",
-                    "Content-Range": "bytes 0-65535/4294967296",
+                    "Content-Range": "bytes 0-63/4294967296",
                 },
             )
         return httpx.Response(404)
@@ -340,5 +340,78 @@ def test_runner_auto_heals_in_place_and_bridges_superseded_samsung(tmp_path: Pat
         digest = format_digest_html(summary)
         assert "fw_oplus0000001" in digest
         assert rep_token in digest
+    finally:
+        db.close()
+
+
+def test_health_budget_does_not_change_download_state(tmp_path, monkeypatch):
+    import pytest
+    from fmr_core.traffic import TrafficLimit
+
+    db = _seed_db(tmp_path)
+    monkeypatch.setenv("FMR_TRAFFIC_DIR", str(tmp_path))
+    monkeypatch.setenv("FMR_STOCK_DAILY_BYTES", "4")
+    calls = []
+    def handler(req):
+        calls.append(req.url.host)
+        return httpx.Response(404, content=b"not found")
+    try:
+        before = db.query("SELECT * FROM download_health ORDER BY public_token")
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                with pytest.raises(TrafficLimit):
+                    run_health_review(db, client=client, resolve_dns=False)
+                assert not client.event_hooks["request"] and not client.event_hooks["response"]
+        assert len(calls) == 1
+        assert db.query("SELECT * FROM download_health ORDER BY public_token") == before
+        with sqlite3.connect(tmp_path / "stock_traffic.sqlite") as ledger:
+            assert ledger.execute("SELECT vendor,requests,download_bytes FROM traffic").fetchall() == [("health",1,9)]
+    finally:
+        db.close()
+
+
+def test_health_probe_stops_after_prefix_and_checks_redirects():
+    from fmr_ingest_stock.health_review import probe_url_off_cf
+    class Prefix(httpx.SyncByteStream):
+        closed = False
+        def __iter__(self):
+            yield b"PK"
+            yield b"\x03\x04"+b"x"*12
+            raise AssertionError("probe read beyond required prefix")
+        def close(self):
+            self.closed = True
+    for status in (200,206):
+        seen=[]
+        body=Prefix()
+        def handle(req):
+            seen.append(req.headers['range'])
+            assert req.headers['accept-encoding']=='identity'
+            if len(seen)==1:
+                return httpx.Response(302, headers={"location":"/firmware.zip"})
+            headers=({"Content-Range":"bytes 0-63/2000000","Content-Length":"64"}
+                     if status==206 else {"Content-Length":"2000000"})
+            return httpx.Response(status,headers=headers,stream=body)
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+            res=probe_url_off_cf(client,url="https://bigota.d.miui.com/start.zip",
+                brand="xiaomi",token="fw_probe",package_type="recovery_zip",resolve_dns=False)
+        assert res.outcome=="ok" and body.closed
+        assert seen==["bytes=0-63"]*2
+
+
+def test_uncertain_prefix_neither_approves_nor_retires_downloads(tmp_path):
+    db=_seed_db(tmp_path)
+    def handle(req):
+        name=req.url.path.split("/")[-1]
+        cr={"dead.zip":"bytes 1024-1087/2000000","vivo.zip":"bytes 0-63/2000000",
+            "oplus.zip":"bytes 0-63/32","ok.zip":"invalid"}[name]
+        body=b"P" if name=="vivo.zip" else b"PK\x03\x04"+bytes(60)
+        return httpx.Response(206,headers={"Content-Range":cr},content=body)
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+            report=run_health_review(db,limit=20,resolve_dns=False,client=client)
+        assert len(report["skipped"])==4
+        assert not any(report[k] for k in ("verified_ok","marked_unavailable","cf_waf_exempted"))
+        rows=db.query("SELECT needs_review,last_runner_outcome FROM download_health")
+        assert len(rows)==4 and all(r["needs_review"]==1 and r["last_runner_outcome"]=="deferred:http_error" for r in rows)
     finally:
         db.close()

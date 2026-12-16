@@ -123,6 +123,7 @@ vendors:
 
   tecno:
     enabled: true
+    min_refresh_seconds: 86400
     adapter: tecno
     status: active_official
     tier: official
@@ -134,6 +135,7 @@ vendors:
 
   infinix:
     enabled: true
+    min_refresh_seconds: 86400
     adapter: infinix
     status: active_official
     tier: official
@@ -145,6 +147,7 @@ vendors:
 
   itel:
     enabled: true
+    min_refresh_seconds: 86400
     adapter: itel
     status: active_official
     tier: official

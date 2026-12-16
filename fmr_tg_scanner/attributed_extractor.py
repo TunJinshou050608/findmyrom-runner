@@ -15,6 +15,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from .traffic import watch
+
 from .evidence_store import _canonical_attachments, _canonical_link_items, compute_shared_body_hash
 from .official_registry import OfficialSourcesRegistry, load_official_registry
 from .quality_audit import quality_errors
@@ -1221,11 +1223,17 @@ class DeepSeekAttributedClient:
             trust_env=False,
             follow_redirects=False,
         ) as client:
-            first = await run_one(client, messages[0])
-            if len(messages) == 1:
-                return [first]
-            rest = await asyncio.gather(*(run_one(client, m) for m in messages[1:]))
-            return [first, *rest]
+            with watch(client, "clean_llm"):
+                first = await run_one(client, messages[0])
+                tasks = [asyncio.create_task(run_one(client, m)) for m in messages[1:]]
+                try:
+                    return [first, *await asyncio.gather(*tasks)]
+                finally:
+                    # Drain all siblings before removing metering hooks and closing the client.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     def extract_batch(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return asyncio.run(self.extract_batch_async(messages))

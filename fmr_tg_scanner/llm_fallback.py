@@ -4,6 +4,7 @@ import os
 import re
 import math
 import httpx
+from .traffic import watch
 from .rule_extractor import handle, safe_url
 
 FIELDS = (
@@ -113,7 +114,7 @@ def completion(text, target=None, rule_reason=None):
     }
 
     with httpx.Client(timeout=httpx.Timeout(connect=10, read=timeout, write=30, pool=10), follow_redirects=False) as client:
-        with client.stream('POST', base + '/chat/completions', json=payload, headers={'Authorization': 'Bearer ' + os.environ['LLM_API_KEY'].strip()}) as response:
+        with watch(client, 'fetch_llm'), client.stream('POST', base + '/chat/completions', json=payload, headers={'Authorization': 'Bearer ' + os.environ['LLM_API_KEY'].strip()}) as response:
             response.raise_for_status()
             body = bytearray()
             for chunk in response.iter_bytes():

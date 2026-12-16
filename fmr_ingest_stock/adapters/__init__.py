@@ -42,6 +42,7 @@ class VendorConfig:
     verify_workers: int = 4
     max_devices: int | None = None
     display_name: str = ""
+    min_refresh_seconds: int = 0
 
     def __post_init__(self) -> None:
         if not self.display_name:
@@ -87,7 +88,11 @@ def load_vendor_configs(path: str | Path | None = None) -> dict[str, VendorConfi
         if status == "suppressed_closed_bootloader" and enabled:
             raise ValueError(f"Suppressed vendor {vendor_id!r} cannot be enabled")
 
+        interval = entry.get("min_refresh_seconds", 0)
+        if type(interval) is not int or not 0 <= interval <= 604800:
+            raise ValueError(f"Invalid min_refresh_seconds for {vendor_id}")
         configs[vendor_id] = VendorConfig(
+            min_refresh_seconds=interval,
             vendor_id=vendor_id,
             enabled=enabled,
             adapter=adapter_name,

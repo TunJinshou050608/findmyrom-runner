@@ -11,6 +11,7 @@ import threading
 import zlib
 from urllib.parse import urlsplit
 
+from fmr_core.traffic import TrafficLimit
 from .channel_search import search_page
 from .html_parser import parse_tg_channel_page,ChannelUnavailableError
 from .message_reader import read_message
@@ -57,6 +58,7 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
         if catalogue_names is not None:
             store.set_meta('device_aliases_v3',catalogue_names)
         try:all_names=aliases(http,store,targets)
+        except TrafficLimit:raise
         except WorkBudgetReached:outcome='budget_reached'
         except Exception as exc:emit({'event':'alias_catalogue_unavailable','error_type':type(exc).__name__})
         if store.meta('scope_resolution_version')!='longest-model-v1':
@@ -159,6 +161,7 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
                 parameters=inspect.signature(fn).parameters
                 kwargs={'target':target,'rule_reason':rule_reason} if 'target' in parameters or any(p.kind==p.VAR_KEYWORD for p in parameters.values()) else {}
                 res=fn(text,**kwargs)
+            except TrafficLimit:raise
             except Exception as exc:
                 llm_stats['errors']+=1
                 status=getattr(getattr(exc,'response',None),'status_code',None)
@@ -343,6 +346,9 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
                     delay=min(3600 if kind=='head' else 21600,delay*(2**min(idle,4)))
                 store.finish(task,delay=delay,payload=payload);processed+=1
                 emit({'event':'task_finished','kind':kind,'device':code,'count':count,'next_in_seconds':delay})
+            except TrafficLimit:
+                store.finish(task,payload=payload)
+                raise
             except WorkBudgetReached:
                 store.finish(task,payload=payload);outcome='budget_reached';incomplete_device=code;break
             except Exception as exc:

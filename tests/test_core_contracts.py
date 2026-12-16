@@ -453,6 +453,7 @@ def test_d1_client_429_short_retry_after_vs_immediate_stop():
             with pytest.raises(D1QuotaExceededError) as exc_info:
                 client.query("SELECT 1 AS ok")
             assert exc_info.value.status_code == 429
+            assert exc_info.value.rate_pause_seconds == 60
             assert mock_post.call_count == 3
             assert mock_sleep.call_count == 2
 
@@ -471,10 +472,22 @@ def test_d1_client_429_short_retry_after_vs_immediate_stop():
             "post",
             return_value=make_429("1", body_msg="exceeded daily write allocation"),
         ) as mock_post:
-            with pytest.raises(D1QuotaExceededError):
+            with pytest.raises(D1QuotaExceededError) as exc_info:
                 client.query("SELECT 1 AS ok")
             assert mock_post.call_count == 1
             assert mock_sleep.call_count == 0
+
+            assert exc_info.value.rate_pause_seconds is None
+
+    for header, expected in [(None, 300), ("nan", 300), ("invalid", 300), ("920.5", 921),
+                             ("Thu, 01 Jan 1970 00:20:00 GMT", 1100)]:
+        with patch("fmr_core.d1_client.time.time", return_value=100), patch.object(
+            client.session, "post", return_value=make_429(header)
+        ) as mock_post:
+            with pytest.raises(D1QuotaExceededError) as caught:
+                client.execute_batch([("SELECT 1", [])])
+            assert caught.value.rate_pause_seconds == expected
+            assert mock_post.call_count == 1
 
     client.close()
 

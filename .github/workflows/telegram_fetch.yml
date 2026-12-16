@@ -27,19 +27,26 @@ jobs:
       group: tg-local-initialize
       cancel-in-progress: false
     steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-        path: tg-code-${{ github.run_id }}
-    - name: Confirm local runner and prepare Python
-      run: |-
-        printf "Runner: %s; host: %s\n" "$RUNNER_NAME" "$(hostname)"
-        python3 -m venv "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}"
-        printf '%s\n' "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}/bin" >> "$GITHUB_PATH"
-    - run: python -m pip install -r requirements.txt
     - name: Check persistent container migration
       id: local
+      working-directory: ${{ github.workspace }}
       run: if [ -f "$FMR_TG_STATE_DIR/initialized.json" ]; then echo "needed=false" >> "$GITHUB_OUTPUT"; else echo "needed=true" >> "$GITHUB_OUTPUT"; fi
+    - name: Verify shared traffic budget before checkout
+      if: steps.local.outputs.needed == 'true'
+      working-directory: ${{ github.workspace }}
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh initialize
+    - uses: actions/checkout@v4
+      if: steps.local.outputs.needed == 'true'
+      with:
+        persist-credentials: false
+        path: tg-code-initialize
+    - name: Confirm release compatibility
+      if: steps.local.outputs.needed == 'true'
+      run: |
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     - name: Read old checkpoints once; never push this repository
       if: steps.local.outputs.needed == 'true'
       uses: actions/checkout@v4
@@ -53,7 +60,7 @@ jobs:
       run: python -u -m fmr_tg_scanner.local_runtime initialize --state-dir "$FMR_TG_STATE_DIR" --source-dir ../old-state
     defaults:
       run:
-        working-directory: tg-code-${{ github.run_id }}
+        working-directory: tg-code-initialize
   fetch:
     if: github.ref == 'refs/heads/main'
     runs-on:
@@ -80,16 +87,19 @@ jobs:
       group: tg-local-worker-${{ matrix.worker }}
       cancel-in-progress: ${{ github.event_name == 'push' }}
     steps:
+    - name: Verify shared traffic budget before checkout
+      working-directory: ${{ github.workspace }}
+      run: bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh fetch-${{ matrix.worker }}
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-        path: tg-code-${{ github.run_id }}
-    - name: Confirm local runner and prepare Python
-      run: |-
-        printf "Runner: %s; host: %s\n" "$RUNNER_NAME" "$(hostname)"
-        python3 -m venv "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}"
-        printf '%s\n' "$RUNNER_TEMP/fmr-tg-local-${GITHUB_RUN_ID}/bin" >> "$GITHUB_PATH"
-    - run: python -m pip install -r requirements.txt
+        path: tg-code-fetch
+    - name: Confirm release compatibility
+      run: |
+        set -eu
+        [[ "${FMR_TRAFFIC_PIN:-}" =~ ^[0-9a-f]{20}$ ]] || exit 2
+        cmp -s requirements.txt /opt/findmyrom-stock-runner/requirements.txt
+        cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     - name: Continuous metadata batches with exclusive device ownership
       env:
         GH_WORKFLOW_TOKEN: ${{ github.token }}
@@ -101,7 +111,7 @@ jobs:
       run: python -u -m fmr_tg_scanner.local_runtime fetch --state-dir "$FMR_TG_STATE_DIR" --worker "$WORKER"
     defaults:
       run:
-        working-directory: tg-code-${{ github.run_id }}
+        working-directory: tg-code-fetch
   handoff:
     if: always() && github.ref == 'refs/heads/main' && needs.fetch.result == 'success'
     needs: fetch
@@ -114,4 +124,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-      run: gh workflow run telegram_fetch.yml --ref main
+      run: |
+        set -e
+        bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh initialize
+        gh workflow run telegram_fetch.yml --ref main
