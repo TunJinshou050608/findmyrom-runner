@@ -200,3 +200,93 @@ def test_profile_change_isolates_cache(queue):
     run(_base_msg("channel_a", 10, TEXT))
     run(_base_msg("channel_b", 10, TEXT), now=120, channel_profiles={"channel_b": "garnet"})
     assert len(calls) == 2
+
+
+def test_invalid_response_stops_per_revision_for_duplicate_posts(queue):
+    run, db, calls, replies = queue
+    messages = [_base_msg(ch, 10, TEXT) for ch in ("channel_a", "channel_b")]
+    for now in (110, 1110, 2110):
+        replies.extend([{}, {}])
+        with pytest.raises(TransientLLMError, match="invalid_response"):
+            run(*messages, now=now)
+    assert len(calls) == 6
+
+    with closing(EvidenceStore(db)) as store:
+        assert store.query("SELECT status,attempts FROM tg_cleaning_queue") == [
+            {"status": "qwen_response_review", "attempts": 3},
+            {"status": "qwen_response_review", "attempts": 3},
+        ]
+        assert store.query("SELECT DISTINCT process_status FROM tg_raw_messages") == [
+            {"process_status": "qwen_response_review"},
+        ]
+        assert not store.fetch_due_cleaning_batch(now=4000)
+        assert not store.fetch_backlog_batch()
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")
+        # The production workflow only self-dispatches if pending rows remain.
+        assert store.query("SELECT count(*) AS n FROM tg_cleaning_queue WHERE status='pending'") == [{"n": 0}]
+
+    replies.append(dict(FACTS, version="v1.4"))
+    edited = _base_msg("channel_a", 10, TEXT.replace("v1.3", "v1.4"))
+    assert run(edited, messages[1], now=4100)["counts"]["posts_publishable"] == 1
+    assert len(calls) == 7
+    with closing(EvidenceStore(db)) as store:
+        assert [r["status"] for r in store.query("SELECT status FROM tg_cleaning_queue ORDER BY post_key")] == [
+            "done", "qwen_response_review",
+        ]
+
+
+def test_transport_failure_interrupts_invalid_streak(queue):
+    run, db, calls, replies = queue
+    msg = _base_msg("channel_a", 10, TEXT)
+    for step, reply in enumerate(({}, {}, 503, {}, {})):
+        replies.extend([reply, reply] if isinstance(reply, dict) else [reply])
+        with pytest.raises(TransientLLMError):
+            run(msg, now=110 + step * 1000)
+    with closing(EvidenceStore(db)) as store:
+        assert store.query("SELECT status,attempts FROM tg_cleaning_queue") == [
+            {"status": "retry_wait", "attempts": 5},
+        ]
+        assert store.query("SELECT streak FROM tg_qwen_invalid_response") == [{"streak": 2}]
+
+
+def test_snapshot_replay_preserves_review_until_new_revision(tmp_path):
+    shard_path = tmp_path / "old-worker.sqlite"
+    with closing(EvidenceStore(shard_path)) as worker, closing(EvidenceStore(tmp_path / "clean.sqlite")) as clean:
+        # Older shards have the same queue and raw schema without the new streak table.
+        worker.execute("DROP TABLE tg_qwen_invalid_response")
+        msg = _base_msg("channel_a", 10, TEXT)
+        first = worker.ingest_message(msg, now=10)
+        clean.sync_raw_and_queue_from_snapshot(shard_path)
+        args = (first["post_key"], first["content_revision_hash"], first["content_revision_no"])
+        for now, expected in ((11, "retry_wait"), (12, "retry_wait"), (13, "qwen_response_review")):
+            assert clean.mark_qwen_invalid_response(*args, cooldown_seconds=0, now=now) == expected
+        worker.ingest_message(msg, now=14)
+        clean.sync_raw_and_queue_from_snapshot(shard_path)
+        assert not clean.fetch_due_cleaning_batch(now=15)
+        assert clean.mark_qwen_invalid_response(*args, cooldown_seconds=0, now=16) == "stale_response"
+
+        worker.ingest_message(dict(msg, text=TEXT.replace("v1.3", "v1.4")), now=17)
+        clean.sync_raw_and_queue_from_snapshot(shard_path)
+        assert clean.mark_qwen_invalid_response(*args, cooldown_seconds=0, now=18) == "stale_response"
+        row, = clean.fetch_due_cleaning_batch(now=18)
+        assert clean.mark_qwen_invalid_response(
+            row["post_key"], row["content_revision_hash"], row["content_revision_no"],
+            cooldown_seconds=0, now=19,
+        ) == "retry_wait"
+        assert clean.query("SELECT streak FROM tg_qwen_invalid_response") == [{"streak": 1}]
+
+
+def test_invalid_response_moves_backlog_to_bounded_queue(tmp_path):
+    with closing(EvidenceStore(tmp_path / "clean.sqlite")) as store:
+        row = store.ingest_message(_base_msg("channel_a", 10, TEXT), now=10,
+                                   enqueue_for_cleaning=False, initial_status="uncleaned_backlog")
+        assert store.fetch_backlog_batch()
+        assert not store.fetch_due_cleaning_batch(now=11)
+        assert store.mark_qwen_invalid_response(
+            row["post_key"], row["content_revision_hash"], row["content_revision_no"],
+            cooldown_seconds=900, now=11,
+        ) == "retry_wait"
+        assert not store.fetch_backlog_batch()
+        assert not store.fetch_due_cleaning_batch(now=910)
+        assert len(store.fetch_due_cleaning_batch(now=911)) == 1

@@ -477,18 +477,23 @@ def clean_v2_once(
                     for follower_msg, follower_audit in followers:
                         ready_to_materialize.append((follower_msg, cache_key, res["raw_model"], follower_audit, True))
                 else:
-                    counts["llm_calls_failed_retry_wait"] += 1 + len(followers)
                     last_err = str(res.get("error") or "llm_transient_failure")
                     for target_msg in [msg, *(m for m, _ in followers)]:
                         pk = target_msg["post_key"]
-                        if not dry_run and store.query("SELECT 1 FROM tg_cleaning_queue WHERE post_key=?", (pk,)):
-                            store.mark_cleaning_retry(
-                                pk,
-                                last_err,
-                                cooldown_seconds=retry_cooldown_seconds,
-                                now=now_ts,
-                            )
-                        sample_decisions.append({"post_key": pk, "action": "retry_wait", "error": last_err})
+                        status = "retry_wait"
+                        if not dry_run:
+                            if qwen and last_err == "invalid_response":
+                                status = store.mark_qwen_invalid_response(
+                                    pk, target_msg["content_revision_hash"],
+                                    int(target_msg.get("content_revision_no") or 1),
+                                    cooldown_seconds=retry_cooldown_seconds, now=now_ts,
+                                )
+                            elif store.query("SELECT 1 FROM tg_cleaning_queue WHERE post_key=?", (pk,)):
+                                store.mark_cleaning_retry(
+                                    pk, last_err, cooldown_seconds=retry_cooldown_seconds, now=now_ts,
+                                )
+                        counts[f"llm_calls_failed_{status}"] += 1
+                        sample_decisions.append({"post_key": pk, "action": status, "error": last_err})
 
             if qwen and any(r.get("error") in ("auth_review", "rate_limited") for r in llm_results):
                 pause_error = TransientLLMError("Qwen paused: " + next(

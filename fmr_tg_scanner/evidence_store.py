@@ -69,6 +69,14 @@ CREATE TABLE IF NOT EXISTS tg_cleaning_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_cleaning_due ON tg_cleaning_queue(status, next_retry_at, enqueued_at);
 
+CREATE TABLE IF NOT EXISTS tg_qwen_invalid_response (
+    post_key TEXT PRIMARY KEY,
+    content_revision_hash TEXT NOT NULL,
+    content_revision_no INTEGER NOT NULL,
+    queue_attempt INTEGER NOT NULL,
+    streak INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tg_extraction_ledger (
     extraction_cache_key TEXT PRIMARY KEY,
     shared_body_hash TEXT NOT NULL,
@@ -488,6 +496,60 @@ class EvidenceStore(SQLiteDB):
             ]
         )
 
+    def mark_qwen_invalid_response(
+        self, post_key: str, revision: str, revision_no: int, *, cooldown_seconds: int, now: float,
+    ) -> str:
+        """Count consecutive invalid responses for one revision and stop on the third."""
+        conn = self.connection
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            raw = conn.execute(
+                """SELECT shared_body_hash,process_status FROM tg_raw_messages
+                WHERE post_key=? AND content_revision_hash=? AND content_revision_no=?""",
+                (post_key, revision, revision_no),
+            ).fetchone()
+            queue = conn.execute("SELECT * FROM tg_cleaning_queue WHERE post_key=?", (post_key,)).fetchone()
+            if not raw or (queue and (
+                queue["status"] not in ("pending", "retry_wait") or
+                queue["content_revision_hash"] != revision or queue["shared_body_hash"] != raw["shared_body_hash"]
+            )) or (not queue and raw["process_status"] != "uncleaned_backlog"):
+                conn.commit()
+                return "stale_response"
+
+            attempts = queue["attempts"] if queue else 0
+            previous = conn.execute(
+                """SELECT streak FROM tg_qwen_invalid_response
+                WHERE post_key=? AND content_revision_hash=? AND content_revision_no=? AND queue_attempt=?""",
+                (post_key, revision, revision_no, attempts),
+            ).fetchone() if queue and queue["last_error"] == "invalid_response" else None
+            streak = previous["streak"] + 1 if previous else 1
+            status = "qwen_response_review" if streak >= 3 else "retry_wait"
+            next_retry = now + cooldown_seconds if status == "retry_wait" else 0
+            conn.execute(
+                """INSERT INTO tg_cleaning_queue
+                (post_key,content_revision_hash,shared_body_hash,status,attempts,next_retry_at,last_error,enqueued_at,updated_at)
+                VALUES (?,?,?,?,?,?,'invalid_response',?,?)
+                ON CONFLICT(post_key) DO UPDATE SET status=excluded.status,attempts=excluded.attempts,
+                    next_retry_at=excluded.next_retry_at,last_error=excluded.last_error,updated_at=excluded.updated_at""",
+                (post_key, revision, raw["shared_body_hash"], status, attempts + 1, next_retry, now, now),
+            )
+            conn.execute(
+                """INSERT INTO tg_qwen_invalid_response VALUES (?,?,?,?,?)
+                ON CONFLICT(post_key) DO UPDATE SET content_revision_hash=excluded.content_revision_hash,
+                    content_revision_no=excluded.content_revision_no,
+                    queue_attempt=excluded.queue_attempt,streak=excluded.streak""",
+                (post_key, revision, revision_no, attempts + 1, streak),
+            )
+            conn.execute(
+                "UPDATE tg_raw_messages SET process_status=?,process_reason=? WHERE post_key=?",
+                (status, f"{status}:invalid_response", post_key),
+            )
+            conn.commit()
+            return status
+        except BaseException:
+            conn.rollback()
+            raise
+
     def mark_cleaning_result(
         self,
         post_key: str,
@@ -796,7 +858,7 @@ def sync_raw_and_queue_from_snapshot(
             # Keep obsolete receipts for diagnosis but never give them to a
             # model or count them as pending work, including legacy mismatches.
             conn.execute("""UPDATE tg_cleaning_queue AS q SET status='superseded'
-                WHERE status IN ('pending','retry_wait') AND EXISTS (
+                WHERE status IN ('pending','retry_wait','qwen_response_review') AND EXISTS (
                   SELECT 1 FROM tg_raw_messages m WHERE m.post_key=q.post_key
                   AND (m.content_revision_hash<>q.content_revision_hash OR m.shared_body_hash<>q.shared_body_hash))""")
             if "tg_cleaning_queue" in tables:
