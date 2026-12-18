@@ -429,6 +429,7 @@ class EvidenceStore(SQLiteDB):
         self,
         *,
         limit: int = 50,
+        offset: int = 0,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
         now_ts = time.time() if now is None else float(now)
@@ -445,10 +446,10 @@ class EvidenceStore(SQLiteDB):
             WHERE q.status IN ('pending', 'retry_wait') AND q.next_retry_at <= ?
               AND q.content_revision_hash = m.content_revision_hash
               AND q.shared_body_hash = m.shared_body_hash
-            ORDER BY q.enqueued_at ASC
-            LIMIT ?
+            ORDER BY q.enqueued_at ASC, q.post_key ASC
+            LIMIT ? OFFSET ?
             """,
-            (now_ts, limit),
+            (now_ts, limit, offset),
         )
 
     def mark_cleaning_retry(

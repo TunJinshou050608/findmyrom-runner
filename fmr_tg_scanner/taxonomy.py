@@ -47,7 +47,7 @@ def project_identity(name):
     return {'id': 'project:' + slug if slug else None, 'name': name, 'aliases': [name]}
 
 
-def classify(message, package, *, device_names=(), accepted=False, llm_output=None):
+def classify(message, package, *, infer_paid=True, device_names=(), accepted=False, llm_output=None):
     text = message.get('text', '')
     heading = extract_clean_heading(text)
     # Release labels apply to the main resource, not companion install instructions.
@@ -59,6 +59,8 @@ def classify(message, package, *, device_names=(), accepted=False, llm_output=No
         evidence[field] = {'value': value, 'source': source if quote else 'unknown', 'evidence': quote}
         return value
     access, quote = access_claim(text)
+    if not infer_paid and access == "paid":  # Explicit Qwen access gate already ran.
+        access, quote = "unknown", None
     record('access', access, quote)
     kind = {'rom':'rom','recovery':'recovery','kernel':'kernel'}.get(package.get('resource_kind'), 'other_tool')
     record('resource_type', kind, heading)

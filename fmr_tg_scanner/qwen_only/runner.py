@@ -1,0 +1,134 @@
+"""Adapter for the 103 cleaner. Keep Qwen facts in a separate ledger namespace."""
+import asyncio
+from collections import Counter
+from .pricing import guard, charge
+from functools import partial
+import hashlib
+import json
+import os
+import re
+import time
+
+from ..attributed_extractor import TransientLLMError, normalize_and_verify_extraction
+from ..traffic import watch
+from . import DashScope, fetch, MODEL, payload, _Paused
+from .structured import extract, payment_text
+from .paid import access
+
+SPEC = 'qwen-selection-v1'
+_WITHDRAW = re.compile(
+    r'(?im)^\W*(?:(?:this|the|previous|last) )?(?:build|rom|release|update) '
+    r'(?:(?:is|was|has been) )?(?:withdrawn|pulled|retracted|recalled)\b'
+    r'|^\W*(?:本次|该|此|本)?(?:版本|构建|刷机包|包)(?:已被|已)?(?:撤回|下架|召回)'
+)
+# Persist cooldown across cycles within a single local_runtime process.
+_resume = 0.0
+
+
+class QwenClient:
+    model_name = MODEL
+
+    def __init__(self, lookup, profile_for, registry):
+        self.lookup = lookup
+        self.profile_for = profile_for
+        self.normalize = partial(normalize_and_verify_extraction, registry=registry, infer_paid=False)
+        self.key = os.getenv('DASHSCOPE_API_KEY', '')
+        self.mode = os.getenv('FMR_QWEN_MODE', 'realtime')
+        if self.mode not in ('realtime','batch'):
+            raise ValueError('invalid FMR_QWEN_MODE')
+        self.billing = Counter()
+        self.verifications = set()
+        self.requests = 0
+        self.retry_after = 0
+
+    def meter(self, amount):
+        self.billing.update(amount)
+        self.billing['max_input_tokens'] = max(self.billing['max_input_tokens'], amount['input_tokens'])
+
+    def check_size(self, msg):
+        # Reserve room for the stricter second prompt before spending on a first pass.
+        guard(payload(msg, self.lookup, self.profile_for(msg), second=True))
+
+    def ensure_configured(self):
+        if not re.fullmatch(r'sk-[!-~]+', self.key):
+            raise TransientLLMError('DASHSCOPE_API_KEY missing or invalid')
+        if time.monotonic() < _resume:
+            raise TransientLLMError('qwen_rate_limited')
+
+    def cache_key(self, msg, base):
+        profile = self.profile_for(msg)
+        data = [SPEC, base, profile, payload(msg, self.lookup, profile)]
+        return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
+
+    def resolve(self, msg, raw):
+        if not isinstance(raw, dict) or not all(
+            type(raw.get(k)) is bool for k in ('release','withdrawn','stock','paid','gsi')
+        ):
+            raise TransientLLMError('qwen_invalid_schema')
+        if raw['withdrawn']:
+            confirmed = bool(msg.get('channel_username') and _WITHDRAW.search(msg['raw_text']))
+            n = self.normalize(dict(is_release=False, is_withdrawal=confirmed), msg)
+            if not confirmed:
+                n.update(decision='withdrawal_review', decision_reason='unconfirmed_withdrawal')
+            return n, None
+        if access(payment_text(msg), raw['paid']) == 'block':
+            n = self.normalize(dict(is_release=True, resource_kind='rom', is_paid_access=True), msg)
+            n.update(decision='excluded_paid_resource', decision_reason='explicit_payment_gate')
+            return n, None
+        if raw['gsi']:
+            n = self.normalize(dict(is_release=False), msg)
+            n.update(decision='excluded_non_core_resource', decision_reason='gsi')
+            return n, None
+        n, holds, channel = extract(raw, msg, self.lookup, self.profile_for(msg), self.normalize)
+        if n is None:
+            if not holds or 'schema' in holds:
+                raise TransientLLMError('qwen_invalid_selection')
+            n = self.normalize(dict(is_release=False), msg)
+        if holds:
+            n.update(decision='evidence_review', decision_reason=holds[0])
+        elif not n['is_release']:
+            n['decision_reason'] = 'qwen_not_release'
+        return n, channel
+
+    def extract_batch(self, messages, budget):
+        return asyncio.run(self._batch(messages, budget))
+
+    async def _batch(self, messages, budget):
+        global _resume
+        async with DashScope(self.key) as api:
+            async def request(body):
+                if api.requests >= budget:
+                    raise _Paused('verification_budget_exhausted')
+                raw, usage = await api(body)
+                self.meter(charge(usage, 'realtime'))
+                return raw, usage
+
+            async def one(msg):
+                error, raw, usage = await fetch(msg, self.lookup, self.profile_for(msg), request,
+                                                verification=msg["post_key"] in self.verifications)
+                if not error:
+                    try:
+                        self.resolve(msg, raw)
+                    except (TransientLLMError, TypeError, KeyError, ValueError, AttributeError,
+                            IndexError, RecursionError):
+                        error = 'invalid_response'
+                return dict(post_key=msg['post_key'], ok=not error, error=error,
+                            raw_model=None if error else raw, usage=usage)
+
+            with watch(api._client, 'clean_llm'):
+                # Reserve one possible verification per message. Reuse unused slots
+                # in the next wave. Unstarted messages remain in the original queue.
+                results = []
+                while len(results) < len(messages) and budget - api.requests >= 2:
+                    start = len(results)
+                    wave = messages[start:start + (budget - api.requests) // 2]
+                    results.extend(await asyncio.gather(*(one(m) for m in wave)))
+                    if api.retry_after or api._auth_failed:
+                        break
+                if budget == 1:
+                    results.append(await one(messages[0]))
+            self.requests = api.requests
+            self.retry_after = int(api.retry_after + 0.999)
+            if self.retry_after:
+                _resume = time.monotonic() + self.retry_after
+            return results

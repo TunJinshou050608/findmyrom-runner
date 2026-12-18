@@ -167,6 +167,11 @@ def publish_explicit_outbox(
             ORDER BY id ASC
             """
         )
+    if pending:
+        from .qwen_only.withdrawals import awaiting_confirmation
+        held = awaiting_confirmation(store)
+        pending = [r for r in pending if r["op_type"] == "WITHDRAW"
+                   or r["resource_key"].partition("|")[2] not in held]
     if not pending:
         return {
             "status": "no_pending_operations",

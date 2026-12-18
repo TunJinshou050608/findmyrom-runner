@@ -9,6 +9,15 @@ name: TG · 清洗
   - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
+      smoke:
+        description: 'Synthetic Qwen check only (no queue or outbox)'
+        type: boolean
+        default: false
+      smoke_mode:
+        description: 'Synthetic check mode only. Run batch again to collect the pending result.'
+        type: choice
+        options: [realtime, batch]
+        default: realtime
       max_calls:
         description: 'Max LLM calls per cycle (production 150; canary 5)'
         default: '150'
@@ -32,7 +41,7 @@ permissions:
   actions: write
 jobs:
   clean:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.smoke == true) || (vars.FMR_QWEN_READY == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')))
     runs-on:
     - self-hosted
     - findmyrom-metadata
@@ -49,11 +58,8 @@ jobs:
       FMR_TG_V2_QUEUE_LIMIT: ${{ inputs.queue_limit || '200' }}
       FMR_TG_V2_BACKLOG_LIMIT: ${{ inputs.backlog_limit || '400' }}
       FMR_TG_DISPATCH_PUBLISH: 'false'
-      LLM_MODEL_NAME: deepseek-flash
-      LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-      LLM_MAX_TOKENS: '1500'
-      LLM_TIMEOUT_SECONDS: '120'
-      LLM_API_BASE_URL: https://api.deepseek.com/v1
+      FMR_TG_PROVIDER: qwen
+      FMR_QWEN_MODE: ${{ vars.FMR_QWEN_MODE || 'realtime' }}
       FMR_TG_CLEAN_CONCURRENCY: '4'
       FMR_TG_CLEAN_DEBUG_SAMPLE: ${{ inputs.debug_sample || 'false' }}
     name: 单独筛选器 · 一致性快照与质量审核
@@ -76,11 +82,25 @@ jobs:
         cmp -s fmr_core/traffic.py /opt/findmyrom-stock-runner/fmr_core/traffic.py
     # The v1 ledger migration is a separate one-time operation. Never grant
     # recurring cleaning jobs the publisher credentials, even after a restore.
+    - name: Verify synthetic release and shared traffic accounting
+      if: inputs.smoke == true
+      env:
+        FMR_QWEN_MODE: ${{ inputs.smoke_mode || 'realtime' }}
+        DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+      run: python -B -m fmr_tg_scanner.qwen_only.smoke
     - name: Audit local snapshots and stage changes locally
+      if: inputs.smoke != true
       id: clean
       env:
-        GH_WORKFLOW_TOKEN: ${{ github.token }}
-      run: python -u -m fmr_tg_scanner.local_runtime clean --state-dir "$FMR_TG_STATE_DIR" --duration "${{ inputs.duration || '600' }}"
+        DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+        CLEAN_DURATION: ${{ inputs.duration || '600' }}
+      run: |
+        if [[ "$FMR_QWEN_MODE" == batch ]]; then
+          CLEAN_DURATION=1
+        else
+          [[ "$FMR_TG_CLEAN_MAX_CALLS" =~ ^[0-9]+$ ]] && (( FMR_TG_CLEAN_MAX_CALLS >= 2 )) || exit 2
+        fi
+        python -u -m fmr_tg_scanner.local_runtime clean --state-dir "$FMR_TG_STATE_DIR" --duration "$CLEAN_DURATION"
     - name: Upload cleaning model usage report
       if: always() && steps.clean.outcome == 'success'
       continue-on-error: true
@@ -92,7 +112,7 @@ jobs:
           ${{ env.FMR_TG_STATE_DIR }}/clean/audits/full-quality-${{ github.run_id }}/report.json
         if-no-files-found: warn
     - name: Continue the independent cleaner
-      if: ${{ always() && !cancelled() && steps.clean.outcome == 'success' && (inputs.self_continue == 'true' || github.event_name == 'schedule') }}
+      if: ${{ always() && !cancelled() && steps.clean.outcome == 'success' && env.FMR_QWEN_MODE == 'realtime' && (inputs.self_continue == 'true' || github.event_name == 'schedule') }}
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
@@ -105,8 +125,12 @@ jobs:
       run: |
         set -euo pipefail
         PENDING="$(python - <<'PY'
-        import os, sqlite3
+        import json, os, sqlite3
         from pathlib import Path
+        report = json.loads((Path(os.environ["FMR_TG_STATE_DIR"]) / "v2-clean-latest.json").read_text())
+        if report.get("counts", {}).get("batch_waiting"):
+            print(0)
+            raise SystemExit
         db_path = Path(os.environ["FMR_TG_STATE_DIR"]) / "clean" / "search-v3" / "search.sqlite"
         if not db_path.is_file():
             print(0)

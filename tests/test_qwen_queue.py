@@ -1,0 +1,202 @@
+"""Exercise the production cleaner and a real temporary queue, without network access."""
+import json
+from contextlib import closing
+
+import httpx
+import pytest
+
+from fmr_tg_scanner.attributed_extractor import DeepSeekAttributedClient, TransientLLMError
+from fmr_tg_scanner.evidence_store import EvidenceStore
+from fmr_tg_scanner.v2_cleaner import clean_v2_once
+from test_tg_v2_phase4_cleaner import _base_msg, _DummyClassifier, _make_state_dir
+
+TEXT = "TestOS v1.3 | Android 14\n#garnet\nBy @ExampleDev"
+FACTS = dict(release=True, stock=False, gsi=False, paid=False, withdrawn=False,
+             kind="rom", targets=[1], writer=1, project="TestOS", version="v1.3",
+             donors=[], excluded=[])
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    root, store = _make_state_dir(tmp_path)
+    db = root / "clean" / "search-v3" / "search.sqlite"
+    store.close()
+    monkeypatch.setattr("fmr_tg_scanner.qwen_only.runner._resume", 0.0)
+    monkeypatch.setenv("FMR_TG_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_API_KEY", "sk-legacy")
+    monkeypatch.setattr(DeepSeekAttributedClient, "__init__", lambda *a, **k: pytest.fail("DS called"))
+    calls = []
+    replies = []
+
+    async def post(client, url, **kwargs):
+        assert url == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        assert client.headers["Authorization"] == "Bearer sk-test"
+        body = kwargs["json"]
+        assert body["model"] == "qwen3.7-flash"
+        assert body["enable_thinking"] is False
+        calls.append(body)
+        assert replies, "unexpected extra request"
+        result = replies.pop(0)
+        request = httpx.Request("POST", url)
+        if isinstance(result, int):
+            return httpx.Response(result, request=request)
+        return httpx.Response(200, request=request, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    def run(*messages, now=110, **kwargs):
+        with closing(EvidenceStore(db)) as store:
+            for msg in messages:
+                store.ingest_message(msg, now=now - 1)
+        return clean_v2_once(root, catalogue_names={"garnet": ["Redmi Note 13 Pro"]},
+                             classifier=_DummyClassifier(), sync_workers=False, now=now, **kwargs)
+
+    return run, db, calls, replies
+
+
+@pytest.mark.parametrize("terms,model_paid,allowed", [
+    ("Paid ROM", False, False),
+    ("Donate to unlock", False, False),
+    ("Optional donations welcome", True, True),
+    ("Not a paid ROM", True, True),
+])
+def test_access_through_outbox(queue, terms, model_paid, allowed):
+    run, db, calls, replies = queue
+    replies.append(dict(FACTS, paid=model_paid))
+    report = run(_base_msg("channel_a", 10, TEXT + "\n" + terms))
+    assert report["outbox_new_operations"] == int(allowed)
+    with closing(EvidenceStore(db)) as store:
+        assert len(store.query("SELECT * FROM tg_publish_outbox")) == int(allowed)
+
+
+def test_cache_and_targeted_withdrawal(queue):
+    run, db, calls, replies = queue
+    replies.append(FACTS)
+    report = run(*[_base_msg(ch, 10, TEXT) for ch in ("channel_a", "channel_b")])
+    assert report["counts"]["outbox_added"] == 2
+    assert report["counts"]["extraction_cache_hits"] == 1
+    assert report["token_usage"]["total_tokens"] == 70
+    report = run(_base_msg("channel_c", 10, TEXT), now=120)
+    assert report["counts"]["extraction_cache_hits"] == 1
+    assert report["counts"]["outbox_added"] == 1
+    assert len(calls) == 1
+
+    with closing(EvidenceStore(db)) as store:
+        for row in store.query("SELECT * FROM tg_publish_outbox"):
+            url = json.loads(row["payload_json"])["package"]["tg_post_url"]
+            store.execute("UPDATE tg_publish_outbox SET status='done' WHERE id=?", (row["id"],))
+            store.execute(
+                "INSERT INTO tg_publish_ledger (resource_key, public_token, device_codename, "
+                "target_post_url, revision_id, payload_hash, status, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'h1', 'active', 130)",
+                (row["resource_key"], row["public_token"], row["device_codename"], url, row["revision_id"]),
+            )
+
+    replies.append(dict(FACTS, release=False, withdrawn=True))
+    report = run(_base_msg("channel_a", 20, "Build withdrawn due to bootloop!",
+                           reply_to_post_url="https://t.me/channel_a/10", reply_to_msg_id=10), now=140)
+    assert report["counts"]["outbox_withdrawn"] == 1
+    with closing(EvidenceStore(db)) as store:
+        rows = store.query("SELECT resource_key FROM tg_publish_outbox WHERE op_type='WITHDRAW'")
+        assert [r["resource_key"] for r in rows] == ["garnet|https://t.me/channel_a/10"]
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+def test_failure_retries_without_cache_or_fallback(queue, status):
+    run, db, calls, replies = queue
+    replies.append(status)
+    with pytest.raises(TransientLLMError):
+        run(_base_msg("channel_a", 10, TEXT), _base_msg("channel_b", 10, TEXT))
+    assert len(calls) == 1
+    with closing(EvidenceStore(db)) as store:
+        rows = store.query("SELECT status FROM tg_cleaning_queue")
+        assert [r["status"] for r in rows] == ["retry_wait", "retry_wait"]
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")
+
+
+def test_second_pass_counts_toward_budget(queue):
+    run, db, calls, replies = queue
+    replies.extend([dict(FACTS, withdrawn=None), FACTS])
+    report = run(_base_msg("channel_a", 10, TEXT), max_llm_calls=2)
+    assert report["counts"]["qwen_requests"] == len(calls) == 2
+    assert report["token_usage"]["total_tokens"] == 140
+    assert report["outbox_new_operations"] == 1
+
+
+def test_dry_run_does_not_consume_queue_or_prime_cache(queue):
+    run, db, calls, replies = queue
+    replies.extend([FACTS, FACTS])
+    preview = run(_base_msg("channel_a", 10, TEXT), dry_run=True)
+    assert preview["counts"]["outbox_would_enqueue"] == 1
+    with closing(EvidenceStore(db)) as store:
+        assert store.query("SELECT status FROM tg_cleaning_queue")[0]["status"] == "pending"
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")
+    assert run(now=120)["outbox_new_operations"] == 1
+    assert len(calls) == 2
+
+
+def test_missing_key_never_uses_legacy_credentials(queue, monkeypatch):
+    run, db, calls, replies = queue
+    monkeypatch.delenv("DASHSCOPE_API_KEY")
+    with pytest.raises(TransientLLMError):
+        run(_base_msg("channel_a", 10, TEXT))
+    assert not calls
+    with closing(EvidenceStore(db)) as store:
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")
+
+
+def test_verification_cannot_overrun_one_request(queue):
+    run, db, calls, replies = queue
+    replies.extend([dict(FACTS, withdrawn=None), FACTS])
+    with pytest.raises(TransientLLMError):
+        run(_base_msg("channel_a", 10, TEXT), max_llm_calls=1)
+    assert len(calls) == 1
+    with closing(EvidenceStore(db)) as store:
+        assert store.query("SELECT status FROM tg_cleaning_queue")[0]["status"] == "retry_wait"
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")
+
+
+def test_unstarted_posts_remain_due(queue):
+    run, db, calls, replies = queue
+    replies.extend([dict(FACTS, withdrawn=None), FACTS])
+    report = run(_base_msg("channel_a", 10, TEXT),
+                 _base_msg("channel_b", 10, TEXT + "\nAdditional notes"), max_llm_calls=2)
+    assert len(calls) == report["counts"]["qwen_requests"] == 2
+    with closing(EvidenceStore(db)) as store:
+        rows = store.query("SELECT status FROM tg_cleaning_queue ORDER BY status")
+        assert [r["status"] for r in rows] == ["done", "pending"]
+
+
+def test_partial_throttle_keeps_paid_for_work(queue):
+    run, db, calls, replies = queue
+    replies.extend([FACTS, 429])
+    with pytest.raises(TransientLLMError, match="rate_limited"):
+        run(_base_msg("channel_a", 10, TEXT), _base_msg("channel_b", 11, TEXT + "\nNotes"))
+    with closing(EvidenceStore(db)) as store:
+        assert len(store.query("SELECT * FROM tg_extraction_ledger")) == 1
+        assert len(store.query("SELECT * FROM tg_publish_outbox")) == 1
+        assert len(store.query("SELECT * FROM tg_cleaning_queue WHERE status='retry_wait'")) == 1
+
+
+def test_unconfirmed_withdrawal_cannot_publish_or_remove(queue):
+    run, db, calls, replies = queue
+    replies.append(dict(FACTS, withdrawn=True))
+    report = run(_base_msg("channel_a", 10, TEXT + "\nShould this build be withdrawn?"))
+    assert report["counts"]["layer3_withdrawal_review"] == 1
+    assert report["outbox_new_operations"] == 0
+
+
+def test_profile_change_isolates_cache(queue):
+    run, db, calls, replies = queue
+    replies.extend([FACTS, FACTS])
+    run(_base_msg("channel_a", 10, TEXT))
+    run(_base_msg("channel_b", 10, TEXT), now=120, channel_profiles={"channel_b": "garnet"})
+    assert len(calls) == 2

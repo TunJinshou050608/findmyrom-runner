@@ -609,6 +609,7 @@ def normalize_and_verify_extraction(
     raw_model: dict[str, Any],
     message: dict[str, Any],
     *,
+    infer_paid: bool = True,
     registry: OfficialSourcesRegistry | None = None,
 ) -> dict[str, Any]:
     """Verify grounding, enforce field attribution isolation, and apply Layer 3 policies (Layer B)."""
@@ -655,7 +656,7 @@ def normalize_and_verify_extraction(
     if is_paid_access and paid_quote and _DONATE_ONLY_RE.search(paid_quote) and not _PAID_GATE_RE.search(corpus):
         is_paid_access = False
         paid_quote = None
-    if not is_paid_access and _PAID_GATE_RE.search(msg["raw_text"] or ""):
+    if infer_paid and not is_paid_access and _PAID_GATE_RE.search(msg["raw_text"] or ""):
         m_paid = _PAID_GATE_RE.search(msg["raw_text"] or "")
         is_paid_access = True
         paid_quote = m_paid.group(0) if m_paid else None
@@ -845,6 +846,7 @@ def materialize_publishable_items(
     normalized: dict[str, Any],
     lookup: DeviceLookupIndex,
     *,
+    infer_paid: bool = True,
     channel_profile_device: str | None = None,
 ) -> dict[str, Any]:
     """Resolve devices against the 103 snapshot and construct Layer C payloads or pending_evidence."""
@@ -928,7 +930,7 @@ def materialize_publishable_items(
             "maintainer_display_name": maint.get("display_name"),
         }
 
-        tax = classify(msg, pkg, device_names=lookup.names.get(code, ()), accepted=True)
+        tax = classify(msg, pkg, infer_paid=infer_paid, device_names=lookup.names.get(code, ()), accepted=True)
         # Apply attributed DeepSeek verified facts cleanly on top of taxonomy structure.
         if proj_name and not tax["project"]["id"]:
             tax["project"]["id"] = (

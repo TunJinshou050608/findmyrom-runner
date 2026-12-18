@@ -19,19 +19,25 @@ IDENTITY = re.compile(r'[a-z0-9][a-z0-9_-]{2,31}')
 
 
 def _resolve_v4_staging_dir(root: Path, explicit_directory: str | Path | None) -> Path | None:
-    if (root / SNAPSHOT_FILENAME).is_file() or (root / 'collectors').is_dir():
+    if (root / 'collectors').is_dir():
         return root
     if explicit_directory is not None:
-        return None
+        return root if (root / SNAPSHOT_FILENAME).is_file() else None
+
     env_v4 = os.environ.get('FMR_STAGING_V4_DIR')
     if env_v4 and Path(env_v4).is_dir():
         return Path(env_v4)
+
     sibling = root.parent / 'staging-v4'
-    if sibling.is_dir() and ((sibling / 'collectors').is_dir() or (sibling / SNAPSHOT_FILENAME).is_file()):
-        return sibling
     default_v4 = Path('/var/lib/findmyrom/staging-v4')
-    if default_v4.is_dir() and ((default_v4 / 'collectors').is_dir() or (default_v4 / SNAPSHOT_FILENAME).is_file()):
-        return default_v4
+    # The catalogue root can hold a cached snapshot but no collection sources.
+    # Resolve the live sources first so refresh and publication use their ledger.
+    for path in (sibling, default_v4):
+        if (path / 'collectors').is_dir():
+            return path
+    for path in (root, sibling, default_v4):
+        if (path / SNAPSHOT_FILENAME).is_file():
+            return path
     return None
 
 
@@ -70,8 +76,18 @@ def _public_google_names(staging: Path, snapshot: dict, names: dict[str, list[st
         # Preserve underscores, e.g. flounder_lte. Do not guess a mapping
         # from a marketing name or overwrite an existing snapshot key.
         key = 'google-' + code
-        if key in published and key not in names and IDENTITY.fullmatch(key):
-            names[key] = list(dict.fromkeys([code, *names.pop(code)]))
+        if key not in published or not IDENTITY.fullmatch(key) or code not in names:
+            continue
+        if key in names:
+            # Dual entries are safe only when the published model explicitly
+            # names this short code and no hardware identity would be lost.
+            target = snapshot['devices'].get(key, {})
+            label = info.get('marketing_name')
+            if (target.get('brand_id') != 'google' or not label
+                    or target.get('marketing_name') != label or info.get('model_numbers')
+                    or target.get('model_numbers') != [code]):
+                continue
+        names[key] = list(dict.fromkeys([*names.get(key, []), code, *names.pop(code)]))
 
 
 def read_catalogue(directory=None, *, for_publication=False):

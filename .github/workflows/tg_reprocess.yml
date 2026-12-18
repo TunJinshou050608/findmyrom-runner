@@ -22,18 +22,14 @@ permissions:
   contents: read
 jobs:
   reprocess:
-    if: github.ref == 'refs/heads/main'
+    # Retired DeepSeek-only maintenance job.
+    if: github.ref == 'refs/heads/main' && false
     runs-on:
     - self-hosted
     - findmyrom-metadata
     timeout-minutes: 115
     environment: production
     env:
-      LLM_MODEL_NAME: deepseek-flash
-      LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-      LLM_MAX_TOKENS: '1500'
-      LLM_TIMEOUT_SECONDS: '120'
-      LLM_API_BASE_URL: https://api.deepseek.com/v1
       CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
       CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}

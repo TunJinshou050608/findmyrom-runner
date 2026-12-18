@@ -5,17 +5,14 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.ref == 'refs/heads/main'
+    # Retired DeepSeek-only maintenance job.
+    if: github.ref == 'refs/heads/main' && false
     runs-on:
     - self-hosted
     - findmyrom-metadata
     timeout-minutes: 10
     environment: production
     env:
-      LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-      LLM_MODEL_NAME: deepseek-flash
-      LLM_MAX_TOKENS: '1500'
-      LLM_TIMEOUT_SECONDS: '120'
       FMR_TG_CACHE_PROBE_WAIT: '20'
     steps:
     - name: Check shared traffic budget before maintenance

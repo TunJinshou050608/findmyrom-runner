@@ -1,4 +1,4 @@
-"""TG Pipeline v2 Incremental Cleaner (Layer 1 -> Layer 2 E5 ONNX -> Layer 3 DeepSeek & Explicit Outbox).
+"""TG Pipeline v2 Incremental Cleaner (Layer 1 -> Layer 2 E5 ONNX -> Layer 3 extraction & Explicit Outbox).
 
 Consumes incremental messages from 103 SQLite `tg_cleaning_queue` (and optional bounded
 `uncleaned_backlog`), performs 3-layer DB persistence, routes incomplete releases to
@@ -157,10 +157,29 @@ def clean_v2_once(
         m_dir = Path(model_dir or os.getenv("FMR_TG_INTENT_MODEL_DIR", str(DEFAULT_MODEL_DIR)))
         clf = IntentClassifier(model_dir=m_dir, registry=registry)
 
-    client = llm_client or DeepSeekAttributedClient()
-    store = EvidenceStore(clean_db)
+    provider = os.getenv("FMR_TG_PROVIDER", "deepseek")
+    if os.getenv("DASHSCOPE_API_KEY") and provider != "qwen" and llm_client is None:
+        raise ValueError("DASHSCOPE_API_KEY requires FMR_TG_PROVIDER=qwen")
+    if provider not in ("qwen", "deepseek"):
+        raise ValueError("Unknown FMR_TG_PROVIDER")
+    qwen = provider == "qwen"
+    spec = EXTRACTION_SPEC_VERSION
     profile_matcher = ChannelProfileMatcher(lookup)
-    raw_profiles = store.load_channel_profiles()
+    raw_profiles = {}
+    if qwen:
+        from .qwen_only.runner import QwenClient, SPEC
+        from .qwen_only.withdrawals import confirm, reply_target, withdrawn, target_changed
+        spec = SPEC
+        if llm_client is not None:
+            raise ValueError("Qwen cannot use a legacy client")
+        def profile_for(msg):
+            return profile_matcher.resolve_single_device(raw_profiles.get(msg["channel_username"]))
+        client = QwenClient(lookup, profile_for, registry)
+        client.ensure_configured()
+    else:
+        client = llm_client or DeepSeekAttributedClient()
+    store = EvidenceStore(clean_db)
+    raw_profiles.update(store.load_channel_profiles())
     if channel_profiles:
         raw_profiles.update({str(k).strip().lower().lstrip("@"): v for k, v in channel_profiles.items()})
     counts: Counter[str] = Counter()
@@ -169,6 +188,15 @@ def clean_v2_once(
     token_usage: Counter[str] = Counter()
 
     try:
+        batches = None
+        batch_mode = qwen and client.mode == "batch"
+        if qwen and (not dry_run or store.query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qwen_jobs'"
+        )):
+            from .qwen_only.batches import Batches
+            batches = Batches(store, client, now_ts, counts, token_usage, preview=dry_run)
+            if not dry_run:
+                batches.poll()
         v1_reconcile: dict[str, Any] = {"status": "skipped_dry_run"}
         if not dry_run:
             v1_reconcile = reconcile_v1_backlog(
@@ -180,7 +208,25 @@ def clean_v2_once(
                 process_version=V2_CLEANER_VERSION,
                 now=now_ts,
             )
+        # Count actual posts, including identical forwards, without consuming the
+        # realtime queue quota on content already submitted in a background job.
         due_rows = store.fetch_due_cleaning_batch(limit=queue_limit, now=now_ts)
+        if batches and batches.busy and not batch_mode and queue_limit > 0:
+            page, due_rows, offset = due_rows, [], 0
+            while page:
+                for row in page:
+                    current = normalize_stored_message(row)
+                    base_key = compute_extraction_cache_key(current, model_name=client.model_name)
+                    if client.cache_key(current, base_key) in batches.busy:
+                        counts["batch_waiting"] += 1
+                    else:
+                        due_rows.append(row)
+                        if len(due_rows) >= queue_limit:
+                            break
+                offset += len(page)
+                if len(due_rows) >= queue_limit or len(page) < queue_limit:
+                    break
+                page = store.fetch_due_cleaning_batch(limit=queue_limit, now=now_ts, offset=offset)
         backlog_rows = []
         remaining_slots = max(0, backlog_limit)
         if remaining_slots > 0 and len(due_rows) < queue_limit:
@@ -194,13 +240,15 @@ def clean_v2_once(
             report = {
                 "status": "idle_no_due_items",
                 "cleaner_version": V2_CLEANER_VERSION,
-                "spec_version": EXTRACTION_SPEC_VERSION,
+                "spec_version": spec, "provider": provider, "model": client.model_name,
+                "qwen_mode": client.mode if qwen else None,
+                "billing": dict(client.billing) if qwen else {},
                 "dry_run": dry_run,
                 "sync": sync_stats,
                 "catalogue_devices": len(names),
                 "catalogue_sources": cat_sources,
                 "counts": dict(counts),
-                "token_usage": {},
+                "token_usage": dict(token_usage),
                 "sample_decisions": [],
                 "llm_sample_decisions": [],
                 "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -327,13 +375,43 @@ def clean_v2_once(
             else:
                 counts["e5_passed_to_llm_stage"] += 1
 
+            if qwen and not dry_run and target_changed(store, msg):
+                counts["withdrawal_target_changed"] += 1
+                store.mark_cleaning_result(post_key, process_status="withdrawal_review",
+                                           process_reason="target_edited_during_inference",
+                                           process_version=V2_CLEANER_VERSION, now=now_ts)
+                continue
             cache_key = compute_extraction_cache_key(msg, model_name=client.model_name)
+            if qwen:
+                cache_key = client.cache_key(msg, cache_key)
             cached = store.get_extraction_ledger(cache_key)
             if cached and isinstance(cached.get("raw_model"), dict):
                 counts["extraction_cache_hits"] += 1
                 ready_to_materialize.append((msg, cache_key, cached["raw_model"], audit_sampled, True))
                 continue
 
+            if qwen:
+                state, result = batches.lookup(cache_key, msg) if batches else ("new", None)
+                if state == "waiting":
+                    counts["batch_waiting"] += 1
+                    continue
+                if state == "ready":
+                    counts["batch_consumed"] += 1
+                    ready_to_materialize.append((msg, cache_key, result, audit_sampled, False))
+                    continue
+                if state == "new":
+                    try:
+                        client.check_size(msg)
+                    except ValueError:
+                        state = "qwen_input_review"
+                if state != "new":
+                    counts[state] += 1
+                    if not dry_run:
+                        store.mark_cleaning_result(post_key, process_status=state, process_reason=state,
+                                                   process_version=V2_CLEANER_VERSION, now=now_ts)
+                    continue
+                if batches and cache_key in batches.seconds:
+                    client.verifications.add(post_key)
             if cache_key in in_batch_followers:
                 counts["extraction_cache_hits"] += 1
                 in_batch_followers[cache_key].append((msg, audit_sampled))
@@ -345,7 +423,16 @@ def clean_v2_once(
             else:
                 counts["llm_budget_deferred"] += 1
 
-        if pending_llm:
+        pause_error = None
+        submit_after_receipts = False
+        if batch_mode and pending_llm:
+            if dry_run:
+                counts["batch_would_submit"] = len(pending_llm)
+            elif batches.busy:
+                counts["batch_deferred"] = len(pending_llm)
+            else:
+                submit_after_receipts = True
+        elif pending_llm:
             try:
                 client.ensure_configured()
             except TransientLLMError as exc:
@@ -362,7 +449,14 @@ def clean_v2_once(
                                 )
                 raise TransientLLMError(f"LLM unavailable for pending batch ({len(pending_llm)} items): {err}") from exc
 
-            llm_results = client.extract_batch([msg for msg, _, _ in pending_llm])
+            messages = [msg for msg, _, _ in pending_llm]
+            if qwen:
+                llm_results = client.extract_batch(messages, max_llm_calls)
+                counts["qwen_requests"] = client.requests
+                counts["llm_budget_deferred"] += len(messages) - len(llm_results)
+                retry_cooldown_seconds = max(retry_cooldown_seconds, client.retry_after)
+            else:
+                llm_results = client.extract_batch(messages)
             by_key = {msg["post_key"]: (msg, cache_key, audit_sampled) for msg, cache_key, audit_sampled in pending_llm}
             ok_in_batch = 0
             last_err: str | None = None
@@ -396,22 +490,42 @@ def clean_v2_once(
                             )
                         sample_decisions.append({"post_key": pk, "action": "retry_wait", "error": last_err})
 
-            if ok_in_batch == 0 and last_err is not None:
-                raise TransientLLMError(f"All {len(pending_llm)} DeepSeek extraction calls failed: {last_err}")
+            if qwen and any(r.get("error") in ("auth_review", "rate_limited") for r in llm_results):
+                pause_error = TransientLLMError("Qwen paused: " + next(
+                    r["error"] for r in llm_results if r.get("error") in ("auth_review", "rate_limited")
+                ))
+            if ok_in_batch == 0 and last_err is not None and not qwen:
+                raise TransientLLMError(f"All {len(pending_llm)} {provider} extraction calls failed: {last_err}")
 
+            if qwen and ok_in_batch == 0 and not pause_error:
+                pause_error = TransientLLMError(f"Qwen batch failed: {last_err}")
+
+        if qwen:
+            from .local_runtime import lock
+            ready_to_materialize.sort(key=lambda entry: entry[2].get("withdrawn") is not True)
         for msg, cache_key, raw_model, audit_sampled, from_cache in ready_to_materialize:
             post_key = msg["post_key"]
-            normalized = normalize_and_verify_extraction(raw_model, msg, registry=registry)
+            if qwen:
+                normalized, profile_device = client.resolve(msg, raw_model)
+            else:
+                normalized = normalize_and_verify_extraction(raw_model, msg, registry=registry)
+                profile_device = profile_matcher.resolve_single_device(
+                    raw_profiles.get(msg["channel_username"])
+                )
             if audit_sampled and normalized["is_release"] and normalized["decision"] == "eligible":
                 counts["audit_sample_false_negative_caught"] += 1
 
             # Explicit Withdrawal Handling (§3.5 / §3.6)
             if normalized["decision"] == "withdraw":
-                targets = _find_active_ledger_targets(store, msg)
+                if qwen:
+                    msg = dict(msg, reply_to_post_url=reply_target(msg))
                 withdrawn_keys: list[str] = []
-                for t in targets:
-                    withdrawn_keys.append(t["resource_key"])
-                    if not dry_run:
+
+                def enqueue_withdrawals():
+                    for t in _find_active_ledger_targets(store, msg):
+                        withdrawn_keys.append(t["resource_key"])
+                        if dry_run:
+                            continue
                         res = enqueue_publish_operation(
                             store,
                             op_type="WITHDRAW",
@@ -424,6 +538,13 @@ def clean_v2_once(
                         )
                         if res.get("enqueued"):
                             counts["outbox_withdrawn"] += 1
+
+                if qwen and not dry_run:
+                    with lock(root, "publish"), confirm(store, msg):
+                        enqueue_withdrawals()
+                else:
+                    enqueue_withdrawals()
+
                 counts["withdrawals_processed"] += 1
                 published_summary = {
                     "status": "withdrawn",
@@ -435,7 +556,7 @@ def clean_v2_once(
                         extraction_cache_key=cache_key,
                         shared_body_hash=msg.get("shared_body_hash") or "",
                         model_name=client.model_name,
-                        spec_version=EXTRACTION_SPEC_VERSION,
+                        spec_version=spec,
                         raw_model=raw_model,
                         normalized=normalized,
                         published=published_summary,
@@ -464,14 +585,14 @@ def clean_v2_once(
                     llm_sample_decisions.append(wd_entry)
                 continue
 
-            profile_device = profile_matcher.resolve_single_device(
-                raw_profiles.get(msg["channel_username"])
-            )
+            if qwen and not dry_run and withdrawn(store, msg):
+                normalized.update(decision="withdrawn", decision_reason="confirmed_withdrawal_reply")
             mat = materialize_publishable_items(
                 msg,
                 normalized,
                 lookup,
                 channel_profile_device=profile_device,
+                infer_paid=not qwen,
             )
             if mat.get("device_resolution", {}).get("channel_profile_fallback"):
                 counts["channel_profile_fallback_used"] += 1
@@ -487,7 +608,7 @@ def clean_v2_once(
                     extraction_cache_key=cache_key,
                     shared_body_hash=msg.get("shared_body_hash") or "",
                     model_name=client.model_name,
-                    spec_version=EXTRACTION_SPEC_VERSION,
+                    spec_version=spec,
                     raw_model=raw_model,
                     normalized=normalized,
                     published=published_summary,
@@ -586,11 +707,16 @@ def clean_v2_once(
                 else:
                     llm_sample_decisions.append(llm_entry)
 
+        # A new upload can fail independently of the previous job. Commit its receipts first.
+        if submit_after_receipts:
+            batches.submit(pending_llm)
         outbox_new_ops = counts["outbox_added"] + counts["outbox_updated"] + counts["outbox_withdrawn"]
         report = {
             "status": "outbox_enqueued" if outbox_new_ops > 0 else "cleaned_no_new_outbox",
             "cleaner_version": V2_CLEANER_VERSION,
-            "spec_version": EXTRACTION_SPEC_VERSION,
+            "spec_version": spec, "provider": provider, "model": client.model_name,
+            "qwen_mode": client.mode if qwen else None,
+            "billing": dict(client.billing) if qwen else {},
             "dry_run": dry_run,
             "sync": sync_stats,
             "v1_reconcile": v1_reconcile,
@@ -604,7 +730,11 @@ def clean_v2_once(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
         if not dry_run:
+            if pause_error:
+                report.update(status="qwen_paused", reason=str(pause_error))
             atomic_json(root / "v2-clean-latest.json", report)
+        if pause_error:
+            raise pause_error
         return report
     finally:
         store.close()
