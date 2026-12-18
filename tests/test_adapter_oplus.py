@@ -627,3 +627,82 @@ def test_realme_gt_7_pro_rmx5011_os_name_and_discovery(
     assert releases[0].region_code == "IN"
     assert releases[0].delivery_mode == "direct_cdn"
     assert releases[0].verification_status == "VERIFIED_IMMUTABLE"
+
+
+@pytest.mark.parametrize(
+    ("version", "ota_target", "size", "host", "base_has_update", "expected"),
+    [
+        ("CPH2465_14.0.0.700(EX01)", "CPH2465", "5232680042", "allawnofs.com", False, True),
+        ("CPH2467_14.0.0.700(EX01)", "CPH2467", "5232680042", "allawnofs.com", False, False),
+        ("CPH2465_14.0.0.700(EX01)", "CPH2467", "5232680042", "allawnofs.com", False, False),
+        ("CPH2465_14.0.0.700(CN01)", "CPH2465", "5232680042", "allawnofs.com", False, False),
+        ("CPH2465_14.0.0.700(EX01)", "CPH2465", "40000", "allawnofs.com", False, False),
+        ("CPH2465_14.0.0.700(EX01)", "CPH2465", "5232680042", "example.com", False, False),
+        ("CPH2465_14.0.0.700(EX01)", "CPH2465", "5232680042", "allawnofs.com", True, True),
+    ],
+)
+def test_nord_ce_3_lite_cph2465_eu_no_result_fallback(
+    patched_oplus_rsa_keys: rsa.RSAPrivateKey,
+    version: str,
+    ota_target: str,
+    size: str,
+    host: str,
+    base_has_update: bool,
+    expected: bool,
+) -> None:
+    csv_bytes = (
+        "Retail Branding,Marketing Name,Device,Model\n"
+        "OnePlus,OnePlus Nord CE 3 Lite 5G,OP5958L1,CPH2465\n"
+        "OnePlus,OnePlus Nord CE 3 Lite 5G,OP5958L1,CPH2467\n"
+        "OnePlus,OnePlus Nord CE 3 Lite 5G,OP5958L1,CPH2513\n"
+        "OnePlus,OnePlus Nord CE 3 Lite 5G,OP5958L1,CPH2515\n"
+    ).encode("utf-16")
+    empty = {"responseCode": 2004, "body": None}
+    eea_requests: list[tuple[str, str, str]] = []
+    eu_host = "component-otapc-eu.allawnos.com"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "storage.googleapis.com":
+            return httpx.Response(200, content=csv_bytes)
+        assert request.method == "POST"
+        model = request.headers["model"]
+        if model == "CPH2465EEA":
+            eea_requests.append((request.url.host, request.headers["nvCarrier"], request.headers["otaVersion"]))
+        if request.url.host != eu_host or model != ("CPH2465" if base_has_update else "CPH2465EEA"):
+            return httpx.Response(200, json=empty)
+        aes_key, _, _ = _server_decrypt_request(request, patched_oplus_rsa_keys)
+        return httpx.Response(
+            200,
+            json=_server_encrypt_response(aes_key, {
+                "otaVersion": ota_target + "_11.A.48_1480_202404271717",
+                "versionName": version,
+                "androidVersion": "14",
+                "gkaReq": 0,
+                "components": [{"componentPackets": {
+                    "type": "1",
+                    "size": size,
+                    "md5": "abcdefabcdefabcdefabcdefabcdefab",
+                    "manualUrl": f"https://gauss-componentotamanual.{host}/ota/package.zip",
+                }}],
+            }),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as raw_client:
+        http = OfficialMetadataHTTP(client=raw_client, sleep_fn=lambda _: None)
+        adapter = OPlusAdapter("oneplus", branches=("A",))
+        device, = adapter.discover_devices(http)
+        assert device.codename == "oneplus-op5958l1"
+        assert device.model_numbers == ("CPH2465", "CPH2467", "CPH2513", "CPH2515")
+        releases = adapter.fetch_releases(device, http)
+
+    assert eea_requests == ([] if base_has_update else [
+        (eu_host, "01000100", "CPH2465_11.A.01_0001_000000000001"),
+    ])
+    assert len(releases) == int(expected)
+    if expected:
+        release, = releases
+        assert release.model_code == "CPH2465"
+        assert release.region_code == "EU"
+        assert release.display_version == "CPH2465_14.0.0.700(EX01)"
+        assert release.file_size_bytes == 5232680042
+        assert release.md5_or_sha256 == "abcdefabcdefabcdefabcdefabcdefab"

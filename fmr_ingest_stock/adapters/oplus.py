@@ -26,6 +26,7 @@ from fmr_ingest_stock.oplus_ota import (
     REGION_CONFIGS,
     OPlusGateError,
     OPlusOTAClient,
+    OPlusPacket,
     clean_oplus_cdn_url,
     zero_tail_seed_version,
 )
@@ -75,6 +76,9 @@ _RE_CHECKSUM = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 _RE_ANDROID_PREFIX = re.compile(r"^android\s+", re.IGNORECASE)
 _RE_OS_VER_NUM = re.compile(r"(\d+(?:\.\d+)*)")
 _RE_OTA_TS = re.compile(r"_(20\d{2})(\d{2})(\d{2})\d{4}$")
+_NORD_CE_3_LITE_CODE = "oneplus-op5958l1"
+_NORD_CE_3_LITE_EU_MODEL = "CPH2465"
+_RE_NORD_CE_3_LITE_EU_VERSION = re.compile(r"CPH2465_\d+(?:\.\d+){3}\(EX01\)")
 _RE_SAFE_REFRESH_FILENAME = re.compile(r"^[A-Za-z0-9_.()+-]{1,240}\.zip$", re.IGNORECASE)
 
 
@@ -356,6 +360,27 @@ class OPlusAdapter(VendorAdapter):
             )
         return OPlusOTAClient(http_client=raw_client, max_retries=max_retries)
 
+    @staticmethod
+    def _query_cph2465_eea(
+        ota_client: OPlusOTAClient, seed_ver: str, carrier: str
+    ) -> OPlusPacket | None:
+        packet = ota_client.query_update(
+            model=f"{_NORD_CE_3_LITE_EU_MODEL}EEA",
+            ota_version=seed_ver,
+            region="EU",
+            nv_carrier=carrier,
+            use_pc_channel=True,
+        )
+        if (
+            packet.response_code != 200
+            or not packet.is_full_ota
+            or packet.size_bytes is None
+            or not _RE_NORD_CE_3_LITE_EU_VERSION.fullmatch((packet.version_name or "").strip())
+            or not (packet.ota_target_version or "").startswith(_NORD_CE_3_LITE_EU_MODEL + "_")
+        ):
+            return None
+        return packet
+
     def fetch_releases(
         self,
         device: AdapterDevice,
@@ -391,6 +416,18 @@ class OPlusAdapter(VendorAdapter):
                                     nv_carrier=carrier,
                                     use_pc_channel=True,
                                 )
+                                if (
+                                    self.vendor_id == "oneplus"
+                                    and device.codename == _NORD_CE_3_LITE_CODE
+                                    and model == _NORD_CE_3_LITE_EU_MODEL
+                                    and region == "EU"
+                                    and packet.response_code == 2004
+                                    and not (packet.manual_url or packet.auto_url)
+                                    and packet.size_bytes is None
+                                ):
+                                    packet = self._query_cph2465_eea(ota_client, seed_ver, carrier)
+                                    if packet is None:
+                                        continue
                             except httpx.HTTPStatusError as exc:
                                 if exc.response.status_code in (400, 403, 404, 410):
                                     continue
