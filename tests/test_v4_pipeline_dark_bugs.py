@@ -1504,3 +1504,79 @@ def test_publisher_coalesced_cross_file_quota_checkpoint_resume(tmp_path: Path) 
         assert len(db.query("SELECT id FROM stock_firmwares")) == 7
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("same_batch", [False, True])
+def test_firmware_digest_conflict_preserves_queue(tmp_path: Path, same_batch: bool) -> None:
+    from dataclasses import replace
+    db = _init_d1_sqlite(tmp_path / "db")
+    spool = OutboxSpool(tmp_path)
+    base = _make_google_specs(1)[0]
+
+    def with_digest(digest):
+        return replace(base, release=replace(base.release, md5_or_sha256=digest))
+
+    def publish():
+        return run_publisher(state_dir=tmp_path, db=db, private_key_hex=TEST_PRIVATE_KEY_HEX,
+                             batch_size=40, utc_day_fn=lambda: "2026-11-19", now_fn=lambda: 1763510400)
+
+    try:
+        spool.enqueue_specs("google", [with_digest("a" * 32)], batch_size=1)
+        if not same_batch:
+            assert publish()["status"] == "ok"
+            db.execute_batch([("UPDATE stock_firmwares SET md5_or_sha256=upper(md5_or_sha256)", ())])
+            spool.enqueue_specs("google", [replace(base, release=replace(with_digest("a" * 32).release, file_size_str="2.34 GB"))], batch_size=1)
+            assert publish()["status"] == "ok"
+        spool.enqueue_specs("google", [with_digest("b" * 32)], batch_size=1)
+        pending = spool.list_pending()
+        with pytest.raises(ValueError, match="Firmware digest conflict"):
+            publish()
+        assert pending and pending == spool.list_pending()
+        assert db.query("SELECT lower(md5_or_sha256) AS digest FROM stock_firmwares") == (
+            [] if same_batch else [{"digest": "a" * 32}])
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("case", ["empty_middle", "partial", "link_only", "race"])
+def test_digest_guard_edge_cases(tmp_path: Path, case: str) -> None:
+    from dataclasses import replace
+    db = _init_d1_sqlite(tmp_path / "db")
+    spool = OutboxSpool(tmp_path)
+    base, other = _make_google_specs(2)
+    a = replace(base, release=replace(base.release, md5_or_sha256="a" * 32))
+    b = replace(base, release=replace(base.release, md5_or_sha256="b" * 32))
+
+    def publish(size=40):
+        return run_publisher(state_dir=tmp_path, db=db, private_key_hex=TEST_PRIVATE_KEY_HEX,
+                             batch_size=size, utc_day_fn=lambda: "2026-11-19", now_fn=lambda: 1763510400)
+
+    try:
+        if case == "empty_middle":
+            specs = [a, base, b]
+        elif case == "partial":
+            specs = [a, b]
+        else:
+            spool.enqueue_specs("google", [a], batch_size=1)
+            publish()
+            if case == "link_only":
+                specs = [replace(base, release=replace(base.release, fast_cdn_url=other.release.fast_cdn_url))]
+            else:
+                specs = [other, replace(a, release=replace(a.release, file_size_str="2.35 GB"))]
+                execute = db.execute_batch
+
+                def race(statements):
+                    execute([("UPDATE stock_firmwares SET md5_or_sha256=?", ("c" * 32,))])
+                    return execute(statements)
+
+                db.execute_batch = race
+        spool.enqueue_specs("google", specs, batch_size=10)
+        with pytest.raises(sqlite3.IntegrityError if case == "race" else ValueError,
+                           match="NOT NULL" if case == "race" else "Firmware digest conflict"):
+            publish(1 if case == "partial" else 40)
+        remaining = [s for path in spool.list_pending() for s in spool.read_specs(path)]
+        assert remaining == ([b] if case == "partial" else specs)
+        assert db.query("SELECT md5_or_sha256 AS digest FROM stock_firmwares") == (
+            [] if case == "empty_middle" else [{"digest": ("c" if case == "race" else "a") * 32}])
+    finally:
+        db.close()

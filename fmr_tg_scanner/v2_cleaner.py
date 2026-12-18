@@ -143,9 +143,10 @@ def clean_v2_once(
     if not clean_db.is_file():
         return {"status": "waiting_for_db", "clean_db": str(clean_db)}
 
+    reviewed_devices: set[str] = set()
     if catalogue_names is None:
         cat_dir = Path(catalogue_dir) if catalogue_dir is not None else None
-        names, cat_sources = read_catalogue(cat_dir, for_publication=True)
+        names, cat_sources = read_catalogue(cat_dir, for_publication=True, reviewed_devices=reviewed_devices)
     else:
         names = catalogue_names
         cat_sources = [{"file": "injected", "devices_read": len(names)}]
@@ -598,6 +599,7 @@ def clean_v2_once(
                 lookup,
                 channel_profile_device=profile_device,
                 infer_paid=not qwen,
+                reviewed_devices=reviewed_devices,
             )
             if mat.get("device_resolution", {}).get("channel_profile_fallback"):
                 counts["channel_profile_fallback_used"] += 1

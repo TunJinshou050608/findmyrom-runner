@@ -151,3 +151,96 @@ def test_missing_device_is_reported_separately_from_quality_rejection(tmp_path):
     assert store.query('SELECT status FROM tg_publish_outbox')==[{'status':'skipped_unknown_device'}]
     assert not db.query('SELECT public_token FROM custom_resources')
     store.close()
+
+
+def test_rom_install_notes_publish_only_from_frozen_source_and_preserve_manual_values(tmp_path):
+    import json
+    from fmr_core.crypto import build_custom_resource_payload, verify_signature
+    from fmr_tg_scanner.rom_install_notes import extract_rom_install_notes
+
+    db = D1Client(local_sqlite_path=str(tmp_path / "d1.sqlite"))
+    db.execute_script((Path(__file__).parents[1] / "schema.sql").read_text())
+    ensure_schema(db, allow_migration=True)
+    db.execute("INSERT INTO brands(id, name, bl_unlock_status) VALUES ('xiaomi', 'Xiaomi', 'easy')")
+    db.execute("INSERT INTO devices(codename, brand_id, marketing_name) VALUES ('alioth', 'xiaomi', 'POCO F3')")
+    key, public_key = generate_keypair()
+    store = EvidenceStore(tmp_path / "ev.sqlite")
+    url = "https://t.me/testupdates/25"
+    resource_key = compute_resource_key("alioth", url)
+
+    def stage(version, text, *, legacy=False, forged=False):
+        item = _make_item(25, version)
+        item["package"]["raw_text_hash"] = hashlib.sha256(text.encode()).hexdigest()
+        if not legacy:
+            item["package"]["rom_install_notes"] = extract_rom_install_notes(text)
+        if forged:
+            item["package"]["rom_install_notes"] = {"firmware": "OS9.9.9.9.UMCMIXM"}
+        item["evidence"]["observed_text"] = text
+        raw_msg = dict(channel_username="testupdates", msg_id=25, text=text)
+        revision_id = store.ingest_message(raw_msg)["content_revision_hash"][:16] + "-alioth"
+        result = enqueue_publish_operation(
+            store, op_type="ADD", resource_key=resource_key, revision_id=revision_id,
+            device_codename="alioth", tg_post_url=url, item=item,
+        )
+        assert result["enqueued"]
+        return result
+
+    def publish():
+        return publish_explicit_outbox(store, db, key)
+
+    def row():
+        return db.query("SELECT * FROM custom_resources")[0]
+
+    notes = "Required firmware: OS1.0.3.0.UMCMIXM\nKnown issues: Camera crashes; NFC does not work"
+    try:
+        stage("v22.1", notes, legacy=True)
+        assert publish()["added"] == 1
+        assert row()["firmware_req_note"] is None
+        assert json.loads(row()["known_bugs_json"]) == []
+
+        stage("v22.2", notes + "\nNew build")
+        assert publish()["updated"] == 1
+        initial = row()
+        assert initial["firmware_req_note"] == "OS1.0.3.0.UMCMIXM"
+        assert json.loads(initial["known_bugs_json"]) == ["Camera crashes", "NFC does not work"]
+        assert verify_signature(
+            build_custom_resource_payload(initial["public_token"], initial["zone_type"], initial["target_post_url"]),
+            initial["ed25519_signature"], public_key,
+        )
+
+        db.execute("UPDATE custom_resources SET firmware_req_note=?",
+                   ("Staff checked EU modem firmware",))
+        stage("v22.3", notes + "\nLegacy writer", legacy=True)
+        publish()
+        assert row()["firmware_req_note"] == "Staff checked EU modem firmware"
+        assert json.loads(row()["known_bugs_json"]) == ["Camera crashes", "NFC does not work"]
+
+        stage("v22.4", "Known issues: None\nRequired firmware: Latest")
+        publish()
+        assert row()["firmware_req_note"] == "Staff checked EU modem firmware"
+        assert json.loads(row()["known_bugs_json"]) == []
+
+        stage("v22.5", notes + "\nSnapshot data mismatch", forged=True)
+        publish()
+        assert row()["firmware_req_note"] == "Staff checked EU modem firmware"
+        assert json.loads(row()["known_bugs_json"]) == []
+    finally:
+        store.close()
+        db.close()
+
+
+def test_explicit_notes_decline_ambiguous_markdown_contacts_and_duplicates():
+    from fmr_tg_scanner.rom_install_notes import extract_rom_install_notes
+
+    for text in (
+        "Known issues: No known issues",
+        "Known bugs: NFC",
+        "Known issues: Camera crashes; contact j@example.com",
+        "Known issues: [NFC does not work](https://example.com)",
+        "Firmware requirement: latest",
+        "Required firmware: Android 14",
+        "Required firmware: OS1.0.3.0.UMCMIXM\nFirmware required: V14.0.1.0.TKHMIXM",
+        "Known issues: Bluetooth fails\nKnown bugs: None",
+        "Known issues: Camera crashes; same as upstream",
+    ):
+        assert extract_rom_install_notes(text) == {}, text

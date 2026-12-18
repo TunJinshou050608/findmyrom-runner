@@ -20,6 +20,8 @@ from .traffic import watch
 from .evidence_store import _canonical_attachments, _canonical_link_items, compute_shared_body_hash
 from .official_registry import OfficialSourcesRegistry, load_official_registry
 from .quality_audit import quality_errors
+from .realme_xt import XT, can_keep_target, reviewed_target
+from .rom_install_notes import extract_rom_install_notes
 from .rule_extractor import GENERIC_MAINTAINERS, PROJECTS, handle as normalize_tg_handle, safe_url
 from .taxonomy import classify, elite_source
 
@@ -848,6 +850,7 @@ def materialize_publishable_items(
     *,
     infer_paid: bool = True,
     channel_profile_device: str | None = None,
+    reviewed_devices: set[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve devices against the 103 snapshot and construct Layer C payloads or pending_evidence."""
     msg = normalize_stored_message(message)
@@ -886,7 +889,18 @@ def materialize_publishable_items(
             dev_res["channel_profile_fallback"] = True
             channel_fallback_used = True
 
+    if XT in (reviewed_devices or ()) and reviewed_target(msg, normalized, lookup, resolved_codes, channel_profile_device):
+        resolved_codes = [XT]
+        dev_res.update(target_in_codenames=False, target_in_marketing=True,
+                       reviewed_model="RMX1921", unresolved_tokens=[])
+        dev_res.pop("channel_profile_fallback", None)
+        channel_fallback_used = False
+    else:
+        resolved_codes = [code for code in resolved_codes if can_keep_target(code, msg, lookup)]
+    dev_res["resolved_codenames"] = resolved_codes
+
     if not resolved_codes:
+        dev_res.pop("channel_profile_fallback", None)
         return {
             "status": "device_unresolved",
             "reason": "no_target_device_matched_catalogue",
@@ -930,7 +944,9 @@ def materialize_publishable_items(
             "maintainer_display_name": maint.get("display_name"),
         }
 
-        tax = classify(msg, pkg, infer_paid=infer_paid, device_names=lookup.names.get(code, ()), accepted=True)
+        # Use only per-release aliases for the reviewed correction.
+        device_names = ("realme-xt", "RMX1921") if dev_res.get("reviewed_model") else lookup.names.get(code, ())
+        tax = classify(msg, pkg, infer_paid=infer_paid, device_names=device_names, accepted=True)
         # Apply attributed DeepSeek verified facts cleanly on top of taxonomy structure.
         if proj_name and not tax["project"]["id"]:
             tax["project"]["id"] = (
@@ -996,7 +1012,7 @@ def materialize_publishable_items(
             tax["package_form"] = normalized["package_form"]
 
         tax["devices"]["applicable_models"] = sorted(
-            {code, *(lookup.names.get(code, ())[:5] if dev_res["target_in_marketing"] else [])}
+            {code, *(device_names[:5] if dev_res["target_in_marketing"] else [])}
         )
         tax["devices"]["excluded_models"] = list(normalized["excluded_devices"])
         tax["evidence"]["attributed_extraction"] = {
@@ -1008,6 +1024,7 @@ def materialize_publishable_items(
         tax["evidence"]["normalization"] = {
             "target_in_codenames": dev_res["target_in_codenames"],
             "target_in_marketing": dev_res["target_in_marketing"],
+            **({"reviewed_model": dev_res["reviewed_model"]} if "reviewed_model" in dev_res else {}),
             **(
                 {"source": "single_device_channel_profile"}
                 if channel_fallback_used
@@ -1015,6 +1032,14 @@ def materialize_publishable_items(
             ),
         }
         pkg["taxonomy"] = tax
+        if (
+            tax["resource_type"] == "rom"
+            and tax.get("package_form") != "gsi"
+            and len(resolved_codes) == 1
+            and not dev_res["unresolved_tokens"]
+            and not msg.get("has_forward_header")
+        ):
+            pkg["rom_install_notes"] = extract_rom_install_notes(raw_text)
 
         q_errs = quality_errors(pkg, True)
         if q_errs:

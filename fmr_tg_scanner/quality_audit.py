@@ -227,8 +227,9 @@ def resource_token(package):
     return 'cr_'+base64.urlsafe_b64encode(digest).decode().rstrip('=')[:13]
 
 
-def publication_row(item,key,run_id):
+def publication_row(item,key,run_id,*,allow_rom_notes=False):
     from fmr_core.crypto import sign_custom_resource
+    from .rom_install_notes import verified_rom_install_notes
     p=item['package'];t=p['taxonomy'];url=p['tg_post_url']
     token=resource_token(p)
     zone='free_rom' if t['resource_type']=='rom' else 'essential_tool'
@@ -237,17 +238,26 @@ def publication_row(item,key,run_id):
     metadata={'taxonomy':t,'evidence':item['evidence'],'source_text_hash':p['raw_text_hash'],
               'audit_version':AUDIT_VERSION,'audit_run_id':run_id,'source_post_url':url,
               'project_recognition_is_author_claim':True}
+    notes = verified_rom_install_notes(p, item["evidence"]) if allow_rom_notes else None
+    firmware = notes.get("firmware") if notes is not None else None
+    issues_json = json.dumps(notes.get("issues", []) if notes is not None else [], ensure_ascii=False)
+    if notes is not None:
+        metadata["rom_install_note_import"] = {
+            "firmware": firmware,
+            "issues": issues_json if notes.get("issues") else None,
+        }
     return (token,p['device_codename'],zone,category,t['project']['name'],int(t['project_recognition']=='official'),
             t['versions']['android'],p['build_version_tag'],p.get('maintainer_display_name') or p.get('maintainer_handle'),
             'https://t.me/'+p['maintainer_handle'].lstrip('@') if p.get('maintainer_handle') else None,url,
-            ', '.join(t['build_variants']),json.dumps([],ensure_ascii=False),p['published_timestamp'],
-            sign_custom_resource(token,zone,url,key),json.dumps(metadata,sort_keys=True,ensure_ascii=False),run_id)
+            ', '.join(t['build_variants']),issues_json,p['published_timestamp'],
+            sign_custom_resource(token,zone,url,key),json.dumps(metadata,sort_keys=True,ensure_ascii=False),run_id,firmware)
 
 
 def publish(out,db,key):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization
     from fmr_core.crypto import verify_signature,build_firmware_payload,build_custom_resource_payload
+    from .rom_install_notes import resource_conflict_updates
     out=Path(out);report=json.loads((out/'report.json').read_text());run_id=report['audit_run_id']
     if not re.fullmatch('[a-fA-F0-9]{64}',key):raise ValueError('Valid existing signing key required')
     public=Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key)).public_key().public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw).hex()
@@ -278,11 +288,11 @@ def publish(out,db,key):
         if errors:excluded.append({'post_url':item['package']['tg_post_url'],'device':item['package']['device_codename'],'reasons':errors})
         else:ready.append(item)
     atomic_json(out/'publication_exclusions.json',{'excluded':excluded})
-    columns='public_token,device_codename,zone_type,category_tag,project_name,is_official,android_version,build_version_tag,maintainer_name,maintainer_contact_tg,target_post_url,gapps_type,known_bugs_json,published_at,ed25519_signature,metadata_json,audit_batch_id'
+    columns='public_token,device_codename,zone_type,category_tag,project_name,is_official,android_version,build_version_tag,maintainer_name,maintainer_contact_tg,target_post_url,gapps_type,known_bugs_json,published_at,ed25519_signature,metadata_json,audit_batch_id,firmware_req_note'
     # Repair only this audit publisher's initial overlong deterministic tokens.
     # Retain the actual resource rows/counters; never delete user resources.
     legacy={token:r for token,r in existing_rows.items() if json.loads(r['metadata_json']).get('audit_version')==AUDIT_VERSION}
-    updates=','.join(c+'=excluded.'+c for c in columns.split(',') if c!='public_token')
+    updates=resource_conflict_updates(columns)
     sql='INSERT INTO custom_resources('+columns+') VALUES ('+','.join('?' for _ in columns.split(','))+') ON CONFLICT(public_token) DO UPDATE SET '+updates+' WHERE custom_resources.maintainer_opted_out=0'
     keep={resource_token(item['package']) for item in ready}
     keep.update('cr_'+hashlib.sha256((item['package']['device_codename']+'|'+item['package']['tg_post_url']).encode()).hexdigest()[:24] for item in ready)

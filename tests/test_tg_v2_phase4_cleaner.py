@@ -966,3 +966,27 @@ def test_same_content_in_newest_shard_preserves_decision_across_intermediate_edi
     assert store.query('select last_observed_at,process_status from tg_raw_messages')==[
         dict(last_observed_at=111,process_status='published_outbox')]
     store.close()
+
+
+def test_only_approved_single_device_release_carries_source_install_notes():
+    from fmr_tg_scanner.attributed_extractor import DeviceLookupIndex, materialize_publishable_items
+    from fmr_tg_scanner.rom_install_notes import verified_rom_install_notes
+
+    msg = _base_msg(
+        "testupdates", 701,
+        "crDroid 10.6 Unofficial | Android 14\nPOCO F3 (alioth)\n"
+        "Maintainer: Ali Dev (@alidev)\n"
+        "Required firmware: V14.0.9.0.TKHMIXM\nKnown issues: Camera crashes",
+        link_items=[{"url": "https://sourceforge.net/projects/example/files/rom.zip", "label": "Download"}],
+    )
+    normalized = normalize_and_verify_extraction(_valid_model_payload(), msg)
+    result = materialize_publishable_items(msg, normalized, DeviceLookupIndex(SAMPLE_CATALOGUE))
+    item = result["publishable"][0]["item"]
+    assert verified_rom_install_notes(item["package"], item["evidence"]) == {
+        "firmware": "V14.0.9.0.TKHMIXM", "issues": ["Camera crashes"],
+    }
+    no_notes = dict(normalized, package_form="gsi")
+    gsi = materialize_publishable_items(msg, no_notes, DeviceLookupIndex(SAMPLE_CATALOGUE))
+    assert all("rom_install_notes" not in pub["item"]["package"] for pub in gsi["publishable"])
+    ineligible = dict(normalized, decision="paid_access")
+    assert not materialize_publishable_items(msg, ineligible, DeviceLookupIndex(SAMPLE_CATALOGUE))["publishable"]

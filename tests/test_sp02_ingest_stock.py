@@ -456,3 +456,16 @@ def test_existing_internal_anchor_is_repaired_without_overwriting_real_devices(d
     assert db.query("SELECT brand_id,marketing_name FROM devices WHERE codename='__global__'") == [
         {'brand_id': 'other', 'marketing_name': 'Global System Anchor'}]
     assert db.query("SELECT marketing_name FROM devices WHERE codename='sample'")[0]['marketing_name'] == 'Real device'
+
+
+def test_device_sync_preserves_ids_and_hardware_when_repairing_motorola_label(db, tmp_path):
+    models = ['XT2421-12', 'XT2421-13', 'XT2421-14', 'XT2421-15']
+    path = write_yaml(tmp_path, [
+        dict(codename='motorola-lionl', brand='motorola', name='Motorola Moto E14 , , ,…', models=models),
+    ])
+    sync_devices(db, path)
+    row = db.query("SELECT codename,brand_id,marketing_name,model_numbers_json FROM devices WHERE codename='motorola-lionl'")[0]
+    assert row["codename"] == 'motorola-lionl'
+    assert row["brand_id"] == 'motorola'
+    assert row["marketing_name"] == 'Motorola Moto E14'
+    assert json.loads(row["model_numbers_json"]) == models

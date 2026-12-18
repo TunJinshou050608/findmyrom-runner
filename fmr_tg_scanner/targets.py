@@ -8,6 +8,7 @@ import sqlite3
 from fmr_ingest_stock.catalogue_store import KIND
 from fmr_ingest_stock.device_identity import clean_model_name, marketing_name
 from fmr_ingest_stock.oem_sources import canonical_code
+from .realme_xt import XT, reviewed_collector_pair
 from .device_snapshot import (
     SNAPSHOT_FILENAME,
     _extract_aliases,
@@ -90,7 +91,7 @@ def _public_google_names(staging: Path, snapshot: dict, names: dict[str, list[st
         names[key] = list(dict.fromkeys([*names.get(key, []), code, *names.pop(code)]))
 
 
-def read_catalogue(directory=None, *, for_publication=False):
+def read_catalogue(directory=None, *, for_publication=False, reviewed_devices: set[str] | None = None):
     root = Path(directory or os.environ.get('FMR_CATALOGUE_STATE_DIR', '/var/lib/findmyrom/catalogue-v3'))
     v4_dir = _resolve_v4_staging_dir(root, directory)
     if v4_dir is not None:
@@ -101,6 +102,8 @@ def read_catalogue(directory=None, *, for_publication=False):
             if for_publication:
                 _public_google_names(v4_dir, snapshot, names)
                 _reviewed_names(snapshot, names)
+                if reviewed_devices is not None and not meta.get("fallback_used") and reviewed_collector_pair(snapshot):
+                    reviewed_devices.add(XT)
             for item in sources:
                 item['snapshot_age_seconds'] = meta['snapshot_age_seconds']
                 if meta.get('fallback_used'):

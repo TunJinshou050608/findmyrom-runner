@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import datetime
+import logging
 from pathlib import PurePosixPath
 import re
 from typing import Any
@@ -34,6 +35,8 @@ from fmr_ingest_stock.release_metadata import iso_date
 
 from .base import AdapterDevice, AdapterRelease, OfficialMetadataHTTP, VendorAdapter
 from .google_play_devices import GOOGLE_PLAY_DEVICES_URL, fetch_google_play_devices
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_OPLUS_VENDORS: tuple[str, ...] = ("oneplus", "oppo", "realme")
 
@@ -392,8 +395,8 @@ class OPlusAdapter(VendorAdapter):
 
         ota_client = self._build_ota_client(http)
         os_name = VENDOR_OS_NAMES[self.vendor_id]
-        releases: list[AdapterRelease] = []
-        seen_identities: set[tuple[str, str, str]] = set()
+        releases: dict[tuple[str, str, str], AdapterRelease] = {}
+        conflicting_identities: set[tuple[str, str, str]] = set()
 
         try:
             for model in models:
@@ -477,12 +480,6 @@ class OPlusAdapter(VendorAdapter):
                                 except ValueError:
                                     continue
 
-                                canon_ver = canonical_version_str(version_name)
-                                dedup_key = (model, region, canon_ver)
-                                if dedup_key in seen_identities:
-                                    continue
-                                seen_identities.add(dedup_key)
-
                                 delivery_mode = "resolver_oplus"
                                 verification_status = "VERIFIED_RESOLVER"
                                 official_url = refresh_url
@@ -507,18 +504,17 @@ class OPlusAdapter(VendorAdapter):
                                 if not version_name:
                                     continue
 
-                                canon_ver = canonical_version_str(version_name)
-                                dedup_key = (model, region, canon_ver)
-                                if dedup_key in seen_identities:
-                                    continue
-                                seen_identities.add(dedup_key)
-
                                 delivery_mode = "direct_cdn"
                                 verification_status = "VERIFIED_IMMUTABLE"
                                 official_url = validated_direct
                                 fast_url = validated_direct
                                 resolver_meta = None
                                 filename = raw_fn
+
+                            canon_ver = canonical_version_str(version_name)
+                            identity = (model, region, canon_ver)
+                            if identity in conflicting_identities:
+                                continue
 
                             size_bytes = packet.size_bytes
                             size_str = format_bytes(size_bytes) if size_bytes is not None else None
@@ -528,42 +524,58 @@ class OPlusAdapter(VendorAdapter):
                             os_ver = _normalize_os_version(packet.coloros_version)
                             checksum = _normalize_checksum(packet.md5)
 
-                            releases.append(
-                                AdapterRelease(
-                                    device_codename=device.codename,
-                                    model_code=model,
-                                    region_code=region,
-                                    version_str=canon_ver,
-                                    android_version=android_ver,
-                                    package_type="recovery_zip",
-                                    original_official_url=official_url,
-                                    fast_cdn_url=fast_url,
-                                    md5_or_sha256=checksum,
-                                    published_date=pub_date,
-                                    file_size_bytes=size_bytes,
-                                    file_size_str=size_str,
-                                    delivery_mode=delivery_mode,
-                                    verification_status=verification_status,
-                                    resolver_meta=resolver_meta,
-                                    display_version=version_name,
-                                    raw_version=packet.ota_target_version or version_name,
-                                    os_name=os_name,
-                                    os_version=os_ver,
-                                    security_patch=sec_patch,
-                                    original_filename=filename,
-                                    vendor_fields={
-                                        "nv_carrier": packet.nv_carrier,
-                                        "ota_target_version": packet.ota_target_version,
-                                        "packet_type": packet.packet_type or "1",
-                                    },
-                                    sources={"oplus_ota_pc_v3": pc_endpoint},
-                                    availability="available",
-                                )
+                            previous = releases.get(identity)
+                            if previous is not None:
+                                previous_checksum = previous.md5_or_sha256
+                                if previous_checksum and checksum and previous_checksum != checksum:
+                                    logger.warning(
+                                        "OPlus OTA digest conflict for %s %s %s: "
+                                        "carrier=%s bytes=%s digest=%s vs carrier=%s bytes=%s digest=%s",
+                                        model, region, canon_ver,
+                                        (previous.vendor_fields or {}).get("nv_carrier"),
+                                        previous.file_size_bytes, previous_checksum,
+                                        carrier, size_bytes, checksum,
+                                    )
+                                    conflicting_identities.add(identity)
+                                    del releases[identity]
+                                    continue
+                                if previous_checksum or not checksum:
+                                    continue
+
+                            releases[identity] = AdapterRelease(
+                                device_codename=device.codename,
+                                model_code=model,
+                                region_code=region,
+                                version_str=canon_ver,
+                                android_version=android_ver,
+                                package_type="recovery_zip",
+                                original_official_url=official_url,
+                                fast_cdn_url=fast_url,
+                                md5_or_sha256=checksum,
+                                published_date=pub_date,
+                                file_size_bytes=size_bytes,
+                                file_size_str=size_str,
+                                delivery_mode=delivery_mode,
+                                verification_status=verification_status,
+                                resolver_meta=resolver_meta,
+                                display_version=version_name,
+                                raw_version=packet.ota_target_version or version_name,
+                                os_name=os_name,
+                                os_version=os_ver,
+                                security_patch=sec_patch,
+                                original_filename=filename,
+                                vendor_fields={
+                                    "nv_carrier": packet.nv_carrier,
+                                    "ota_target_version": packet.ota_target_version,
+                                    "packet_type": packet.packet_type or "1",
+                                },
+                                sources={"oplus_ota_pc_v3": pc_endpoint},
+                                availability="available",
                             )
         finally:
             ota_client.close()
 
-        return releases
+        return list(releases.values())
 
     def resolve_delivery(
         self,

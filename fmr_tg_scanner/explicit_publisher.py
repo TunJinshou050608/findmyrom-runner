@@ -25,6 +25,7 @@ from fmr_core.crypto import (
 )
 from .evidence_store import EvidenceStore
 from .quality_audit import AUDIT_VERSION, publication_row, quality_errors, resource_token
+from .rom_install_notes import resource_conflict_updates
 
 VALID_OPS = ("ADD", "UPDATE", "WITHDRAW")
 
@@ -239,9 +240,9 @@ def publish_explicit_outbox(
         "public_token,device_codename,zone_type,category_tag,project_name,is_official,"
         "android_version,build_version_tag,maintainer_name,maintainer_contact_tg,"
         "target_post_url,gapps_type,known_bugs_json,published_at,ed25519_signature,"
-        "metadata_json,audit_batch_id"
+        "metadata_json,audit_batch_id,firmware_req_note"
     )
-    updates = ",".join(f"{c}=excluded.{c}" for c in columns.split(",") if c != "public_token")
+    updates = resource_conflict_updates(columns)
     upsert_sql = (
         f"INSERT INTO custom_resources({columns}) VALUES ({','.join('?' for _ in columns.split(','))}) "
         f"ON CONFLICT(public_token) DO UPDATE SET {updates} WHERE custom_resources.maintainer_opted_out=0"
@@ -281,13 +282,14 @@ def publish_explicit_outbox(
 
         if op_type in ("ADD", "UPDATE"):
             pkg = data["package"]
+            allow_rom_notes = False
             # A newer observation can arrive after cleaning but before the
             # daily publisher. Check only the v2 content-bound revision format.
             if re.fullmatch(r"[0-9a-f]{16}-" + re.escape(code), rev_id):
                 channel = str(pkg.get("channel_username") or "").strip().lower().lstrip("@")
                 post_key = f"{channel}|{pkg.get('msg_id')}"
                 current = store.query(
-                    "SELECT content_revision_hash,tg_post_url FROM tg_raw_messages WHERE post_key=?",
+                    "SELECT content_revision_hash,tg_post_url,raw_text FROM tg_raw_messages WHERE post_key=?",
                     (post_key,),
                 )
                 if (not current or current[0]["content_revision_hash"][:16] != rev_id[:16]
@@ -298,6 +300,9 @@ def publish_explicit_outbox(
                     )
                     skipped += 1
                     continue
+                if "rom_install_notes" in pkg:
+                    source_hash = hashlib.sha256(current[0]["raw_text"].encode("utf-8")).hexdigest()
+                    allow_rom_notes = source_hash == pkg.get("raw_text_hash")
             if code not in known_devices or quality_errors(pkg, True):
                 reason = 'skipped_unknown_device' if code not in known_devices else 'skipped_ineligible'
                 store.execute(
@@ -311,6 +316,7 @@ def publish_explicit_outbox(
                 {"package": pkg, "evidence": data.get("evidence") or {}},
                 key,
                 batch_run_id,
+                allow_rom_notes=allow_rom_notes,
             )
             if not verify_signature(
                 build_custom_resource_payload(values[0], values[2], values[10]),

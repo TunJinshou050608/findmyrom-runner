@@ -387,6 +387,32 @@ def _bootstrap_ledger_from_d1(
     return bootstrapped_rows
 
 
+class FirmwareDigestConflict(ValueError):
+    """Unsafe change to a previously identified firmware object."""
+
+
+def _check_catalogue_digests(db: D1Client, specs: Sequence[PublishSpecV1], *, by_model: bool) -> None:
+    """Read before journaling under the publisher lock. Never replace a known, different digest."""
+    candidates = specs
+    model = "AND COALESCE(NULLIF(f.model_code, ''), f.device_codename) = p.model" if by_model else ""
+    for start in range(0, len(candidates), 14):
+        chunk = candidates[start:start + 14]
+        values = ",".join(["(?,?,?,?,?,?,?)"] * len(chunk))
+        params = [v for spec in chunk for v in (*spec.identity_tuple, spec.release.md5_or_sha256, spec.release.fast_cdn_url)]
+        hits = db.query(f"""
+            WITH p(device,model,region,version,kind,digest,url) AS (VALUES {values})
+            SELECT f.public_token FROM p JOIN stock_firmwares AS f
+              ON f.device_codename = p.device {model} AND f.region_code = p.region
+             AND f.version_str = p.version AND f.package_type = p.kind
+            WHERE NULLIF(trim(f.md5_or_sha256), '') IS NOT NULL
+              AND (lower(trim(f.md5_or_sha256)) <> lower(trim(p.digest))
+                   OR (p.digest IS NULL AND f.fast_cdn_url IS NOT p.url))
+            LIMIT 1
+        """, params)
+        if hits:
+            raise FirmwareDigestConflict(f"Firmware digest conflict: {hits[0]['public_token']}")
+
+
 def _build_batch_statements_and_ledger_updates(
     *,
     specs: Sequence[PublishSpecV1],
@@ -447,6 +473,9 @@ def _build_batch_statements_and_ledger_updates(
 
     if not publishable_specs:
         return [], [], [], [], quarantined_4tuple
+
+    if db is not None:
+        _check_catalogue_digests(db, publishable_specs, by_model=caps.has_idx_fw_identity)
 
     delivery_hashes: dict[str, str | None] = {
         spec.identity_key: _compute_delivery_sha256(spec) for spec in publishable_specs
@@ -567,6 +596,8 @@ def _build_batch_statements_and_ledger_updates(
         else "ON CONFLICT(device_codename, region_code, version_str, package_type)"
     )
 
+    # A concurrent writer may change D1 after the read. Fail the entire atomic
+    # batch via fast_cdn_url NOT NULL; a skipped UPDATE would advance the ledger.
     fw_upsert_sql = f"""
         INSERT INTO stock_firmwares (
             public_token, device_codename, region_code, model_code, version_str,
@@ -581,7 +612,13 @@ def _build_batch_statements_and_ledger_updates(
             file_size_str = COALESCE(excluded.file_size_str, stock_firmwares.file_size_str),
             md5_or_sha256 = COALESCE(excluded.md5_or_sha256, stock_firmwares.md5_or_sha256),
             original_official_url = excluded.original_official_url,
-            fast_cdn_url = excluded.fast_cdn_url,
+            fast_cdn_url = CASE
+                WHEN NULLIF(trim(stock_firmwares.md5_or_sha256), '') IS NOT NULL
+                  AND (lower(trim(stock_firmwares.md5_or_sha256)) <> lower(excluded.md5_or_sha256)
+                       OR (excluded.md5_or_sha256 IS NULL AND stock_firmwares.fast_cdn_url IS NOT excluded.fast_cdn_url))
+                THEN NULL
+                ELSE excluded.fast_cdn_url
+            END,
             published_date = COALESCE(excluded.published_date, stock_firmwares.published_date),
             ed25519_signature = CASE
                 WHEN stock_firmwares.fast_cdn_url IS NOT excluded.fast_cdn_url
@@ -957,6 +994,7 @@ def _execute_publisher_locked(
                 elif cur.committed > 0:
                     outbox.rewrite_uncommitted(cur.path, cur.specs[cur.committed :])
 
+        known_objects: dict[str, tuple[str, str]] = {}
         cur_file_idx = 0
         cur_spec_idx = 0
 
@@ -1011,6 +1049,14 @@ def _execute_publisher_locked(
                     spec = cursor.specs[cur_spec_idx]
                     prior = ledger_map.get(spec.identity_key)
                     spec = _stable_sony_spec(spec, prior.get("delivery_sha256") if prior else None)
+                    digest = spec.release.md5_or_sha256
+                    url = spec.release.fast_cdn_url
+                    seen = known_objects.get(spec.identity_key)
+                    if seen and ((digest and digest.lower() != seen[0]) or (not digest and url != seen[1])):
+                        _finalize_pauses()
+                        raise FirmwareDigestConflict("Firmware digest conflict within pending batch")
+                    if digest:
+                        known_objects[spec.identity_key] = (digest.lower(), url)
                     delivery_hash = _compute_delivery_sha256(spec)
                     if (
                         prior is not None
@@ -1164,6 +1210,9 @@ def _execute_publisher_locked(
                             if v is cursor:
                                 loaded_files.pop(k, None)
 
+            except FirmwareDigestConflict:
+                _finalize_pauses()
+                raise
             except D1QuotaExceededError as qe:
                 _finalize_pauses()
                 return {

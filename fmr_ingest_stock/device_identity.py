@@ -6,9 +6,23 @@ MARKET_SUFFIX=re.compile(r'(?:\s*[(\[]\s*|\s+|\s*[·,–—]\s*)'+MARKETS+r'(?:\
 HARDWARE_CODE=re.compile(r'\b(?:CPH\d{4,5}|RMX\d{4,5}|SM-[A-Z0-9]+|PD\d{4}[A-Z]*|P[A-Z]{2}\d{3}|AI\d{4}[A-Z]?|ZS\d{3}[A-Z]{2})\b',re.I)
 
 
+MOTOROLA_PRODUCT = re.compile(r'^(?:Motorola\s+)?(?:Moto|Edge|Razr)\s+\S', re.I)
+MOTOROLA_MODEL_FIELD = re.compile(r'(?:XT\d{4,5}(?:-\d{1,3})?|(?:XT\d{1,5}(?:-\d{0,3})?)?(?:…|\.{3}))', re.I)
+
+
 def clean_model_name(value):
     name=str(value).strip()
     while MARKET_SUFFIX.search(name):name=MARKET_SUFFIX.sub('',name).strip()
+    return name
+
+
+def _motorola_product_without_model_list(name):
+    """Remove a separately punctuated list containing only Motorola model IDs."""
+    product, *fields = (field.strip() for field in name.split(','))
+    if fields and MOTOROLA_PRODUCT.match(product) and all(
+        not field or MOTOROLA_MODEL_FIELD.fullmatch(field) for field in fields
+    ):
+        return product
     return name
 
 
@@ -32,6 +46,8 @@ def marketing_name(device):
     if vendor in ('asus','rog'):
         name=re.sub(r'\s+(?:AI\d{4}[A-Z]?|ZS\d{3}[A-Z]{2})\b.*$','',name,flags=re.I)
         name=re.sub(r'^ROG\s+(?=\d)','ROG Phone ',name,flags=re.I)
+    if vendor=='motorola':
+        name=_motorola_product_without_model_list(name)
     name=re.sub(r'\(\s*\)','',name)
     name=re.sub(r'\s+',' ',name.strip(' ,'))
     prefixes={'google':('Google',r'^(?:Pixel|Nexus)\b'),'samsung':('Samsung',r'^Galaxy\b'),

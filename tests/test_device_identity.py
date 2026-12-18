@@ -36,3 +36,20 @@ def test_clean_model_name_and_motorola_razr_override():
 def test_restricted_brands_are_rejected_at_publish_spec_contract(restricted_brand):
     with pytest.raises(ValueError, match='Restricted brand_id'):
         DeviceSpec(codename='sample', brand_id=restricted_brand, marketing_name='Sample')
+
+
+@pytest.mark.parametrize('raw,models,expected', [
+    ('Motorola Moto G35 5G , , , XT2…', 'XT2433-1, XT2433-2, XT2433-4, XT2433-5', 'Motorola Moto G35 5G'),
+    ('Motorola Moto G04s , , , XT2…', 'XT2421-6, XT2421-7, XT2421-8, XT2421-9, XT2421-10', 'Motorola Moto G04s'),
+    ('Motorola Moto E14 , , ,…', 'XT2421-12, XT2421-13, XT2421-14, XT2421-15', 'Motorola Moto E14'),
+    ('Motorola Moto G05 5G , , , XT2…', 'XT2523-2, XT2523-3, XT2523-4, XT2523-5', 'Motorola Moto G05 5G'),
+    ('Motorola Moto E14 XT2421-12, XT2421-13, XT2421-14,…', 'XT2421-12, XT2421-13, XT2421-14, XT2421-15', 'Motorola Moto E14'),
+    ('Motorola Moto G35 5G XT2433-1, XT2433-2, XT2433-4, XT2…', 'XT2433-1, XT2433-2, XT2433-4', 'Motorola Moto G35 5G'),
+    ('Moto E14, XT2421-12, XT2421-13, XT2421-14', 'XT2421-12, XT2421-13', 'Motorola Moto E14'),
+    ('Moto G, Business Edition', 'XT2000-1', 'Motorola Moto G, Business Edition'),
+    ('Moto G, Moto G Plus', 'XT2000-1', 'Motorola Moto G, Moto G Plus'),
+    ('Moto G, Business Edition, XT2433-1', '', 'Motorola Moto G, Business Edition, XT2433-1'),
+    ('XT2421-12', 'XT2421-12', 'XT2421-12'),
+])
+def test_motorola_comma_suffix_distinguishes_model_list_from_product_names(raw, models, expected):
+    assert marketing_name({'vendor': 'motorola', 'upstream_id': 'model', 'name': raw, 'models': models}) == expected
