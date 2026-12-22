@@ -24,7 +24,7 @@ for module in service.py streaming_probe.py prepared.py; do
   curl --disable --noproxy '*' --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
     "$base_url/$module" --output "$work_dir/app/fmr_extractor/$module"
 done
-printf '%s  %s\n' 'c3e5147699dcdc48950eb2f245e839be2148761fc852516ff095f621e266f66e' "$work_dir/app/fmr_extractor/service.py" '9c4656a3b7da8eb67c598cb3655cd668220fff30853b565c719e4784d26cb2ea' "$work_dir/app/fmr_extractor/streaming_probe.py" 'c311a72eb317ae6f82416a7491944629cc3f1338a7fd3705dd5affe74d9f2066' "$work_dir/app/fmr_extractor/prepared.py" | sha256sum --check --status
+printf '%s  %s\n' 'a833d12f49815abdd6ad17bbd59ee911186b410ad6676962079ef01497002a94' "$work_dir/app/fmr_extractor/service.py" '9c4656a3b7da8eb67c598cb3655cd668220fff30853b565c719e4784d26cb2ea' "$work_dir/app/fmr_extractor/streaming_probe.py" '8c98cdd7d832407ef9814fecb6b5e05a8e1d0187efb51ba8d6ec019b478ab19a' "$work_dir/app/fmr_extractor/prepared.py" | sha256sum --check --status
 "$python_bin" -B - "$work_dir/app" <<'PYTEST'
 import sys, json, time, hmac, hashlib
 sys.path.insert(0, sys.argv[1])
