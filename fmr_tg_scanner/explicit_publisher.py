@@ -18,6 +18,7 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from fmr_core.outbox import REINSTATE_TG, commit_catalog_batch
 from fmr_core.crypto import (
     build_custom_resource_payload,
     build_firmware_payload,
@@ -325,7 +326,14 @@ def publish_explicit_outbox(
             ):
                 raise RuntimeError(f"Generated signature failed self-verification for {values[0]}")
 
-            db.execute_batch([(upsert_sql, values)])
+            touched = {values[1], code}
+            if d1_row:
+                touched.add(d1_row["device_codename"])
+            commit_catalog_batch(db, [(upsert_sql, values),
+                (REINSTATE_TG, (values[0],)),
+                ("UPDATE devices SET phase2_roms_enabled=1 WHERE phase2_roms_enabled!=1 AND codename=?", (code,))],
+                touched, event=[op_id, res_key, rev_id], operation=op_type, payload=data)
+            existing_d1[token] = dict(zip(columns.split(","), values))
             enabled_devices.add(code)
             p_hash = hashlib.sha256(
                 json.dumps(pkg, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -355,14 +363,12 @@ def publish_explicit_outbox(
                 ]
             )
         elif op_type == "WITHDRAW":
-            db.execute_batch(
-                [
-                    (
-                        "DELETE FROM custom_resources WHERE public_token=? AND maintainer_opted_out=0",
-                        (token,),
-                    )
-                ]
-            )
+            if d1_row:
+                commit_catalog_batch(db, [
+                    ("DELETE FROM custom_resources WHERE public_token=? AND maintainer_opted_out=0", (token,))
+                ], {code, d1_row["device_codename"]}, event=[op_id, res_key, rev_id],
+                    operation="withdraw", payload=token, revocations=[token], revocation_reason="tg:withdraw")
+                existing_d1.pop(token, None)
             withdrawn += 1
             store.execute_batch(
                 [
@@ -381,16 +387,6 @@ def publish_explicit_outbox(
                         (res_key, token, code, data.get("tg_post_url") or "", rev_id, now_ts),
                     ),
                 ]
-            )
-
-    if enabled_devices:
-        sorted_devs = sorted(enabled_devices)
-        for offset in range(0, len(sorted_devs), 50):
-            chunk = sorted_devs[offset : offset + 50]
-            placeholders = ",".join("?" for _ in chunk)
-            db.execute(
-                f"UPDATE devices SET phase2_roms_enabled=1 WHERE phase2_roms_enabled!=1 AND codename IN ({placeholders})",
-                chunk,
             )
 
     return {

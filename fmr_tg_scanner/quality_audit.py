@@ -7,12 +7,14 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-import os
 from pathlib import Path
 import re
 import time
-from urllib.parse import urlsplit
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urljoin, urlsplit
 import zlib
+
+from fmr_core.outbox import REINSTATE_TG, commit_catalog_batch
 
 from .frontier_repair import repair
 from .html_parser import parse_tg_channel_page, ChannelUnavailableError
@@ -296,14 +298,23 @@ def publish(out,db,key):
     sql='INSERT INTO custom_resources('+columns+') VALUES ('+','.join('?' for _ in columns.split(','))+') ON CONFLICT(public_token) DO UPDATE SET '+updates+' WHERE custom_resources.maintainer_opted_out=0'
     keep={resource_token(item['package']) for item in ready}
     keep.update('cr_'+hashlib.sha256((item['package']['device_codename']+'|'+item['package']['tg_post_url']).encode()).hexdigest()[:24] for item in ready)
+    # Never lift a block between the upsert and a withdrawal in this same audit.
+    withdrawals=[]
+    explicit_withdraw_path=out/'explicit_withdrawals.json'
+    if explicit_withdraw_path.exists():
+        for entry in json.loads(explicit_withdraw_path.read_text()).get('withdrawals',[]):
+            if entry.get('resource_key') and entry.get('revision_id') and entry.get('public_token'):
+                withdrawals.append(entry)
+    removed={r['public_token'] for r in withdrawals}
     expected={};committed=0;rows_upserted=0
     for offset in range(0,len(ready),10):
-        chunk=ready[offset:offset+10];statements=[]
+        chunk=ready[offset:offset+10];statements=[];touched=set()
         for item in chunk:
             values=publication_row(item,key,run_id);expected[values[0]]=values
             p=item['package']
             old='cr_'+hashlib.sha256((p['device_codename']+'|'+p['tg_post_url']).encode()).hexdigest()[:24]
             if old in legacy and legacy[old]['device_codename']==p['device_codename'] and legacy[old]['target_post_url']==p['tg_post_url']:
+                touched.add(p["device_codename"])
                 statements.append(('UPDATE custom_resources SET public_token=?,ed25519_signature=? WHERE public_token=? AND maintainer_opted_out=0',(values[0],values[14],old)))
             before=existing_rows.get(values[0])
             same=False
@@ -313,9 +324,14 @@ def publish(out,db,key):
                 old_meta.pop('audit_run_id',None);new_meta.pop('audit_run_id',None)
                 same=old_meta==new_meta and all(before[k]==v for k,v in pairs.items() if k not in ('metadata_json','audit_batch_id'))
             if not same:
+                touched.add(values[1])
+                if before:
+                    touched.add(before['device_codename'])
                 statements.append((sql,values));rows_upserted+=1
+                if values[0] not in removed:
+                    statements.append((REINSTATE_TG,(values[0],)))
         # Each request is an atomic chunk of the same audited full publication cohort.
-        if statements:db.execute_batch(statements)
+        commit_catalog_batch(db,statements,touched,event=run_id,operation='tg-audit',payload=statements)
         committed+=len(chunk)
         atomic_json(out/'publication_progress.json',{'committed':committed,'planned':len(ready),'audit_run_id':run_id})
         print(json.dumps({'event':'D1_publication_progress','committed':committed,'planned':len(ready)}),flush=True)
@@ -331,25 +347,44 @@ def publish(out,db,key):
     if len(result_rows)!=len(ready):raise RuntimeError('Published row count does not match the audited cohort')
     # v2 Section 3.6: Full-cohort diff deletion is abolished. Only explicit
     # WITHDRAW operations carrying (resource_key, revision_id) may remove rows.
-    withdrawals=[]
-    explicit_withdraw_path=out/'explicit_withdrawals.json'
-    if explicit_withdraw_path.exists():
-        for entry in json.loads(explicit_withdraw_path.read_text()).get('withdrawals',[]):
-            if entry.get('resource_key') and entry.get('revision_id') and entry.get('public_token'):
-                withdrawals.append(entry)
-    atomic_json(out/'withdrawn_previous_audit_rows.json',{'reason':'explicit_withdrawn_only','rows':withdrawals})
+    # Persist verification targets before DELETE. A retry after commit can
+    # no longer reconstruct their device/tab from custom_resources.
+    journal=out/'withdrawn_previous_audit_rows.json'
+    prior=json.loads(journal.read_text()) if journal.exists() else {}
+    withdrawn=prior.get('targets',{}) if prior.get('rows')==withdrawals else {}
+    def checkpoint():
+        atomic_json(journal,{'reason':'explicit_withdrawn_only','rows':withdrawals,'targets':withdrawn})
+    checkpoint()
     for offset in range(0,len(withdrawals),10):
         chunk=withdrawals[offset:offset+10]
-        db.execute_batch([("DELETE FROM custom_resources WHERE public_token=? AND maintainer_opted_out=0",(r['public_token'],)) for r in chunk])
+        rows=select_in('custom_resources','public_token',[r['public_token'] for r in chunk],
+                       'public_token,device_codename,zone_type,maintainer_opted_out')
+        statements=[];tokens=[]
+        for row in rows:
+            if row['maintainer_opted_out']:continue
+            token=row['public_token']
+            tab='roms' if row['zone_type']=='free_rom' else 'recoveries'
+            targets=withdrawn.setdefault(row['device_codename'],{}).setdefault(tab,[])
+            if token not in targets:targets.append(token)
+            tokens.append(token)
+            statements.append(("DELETE FROM custom_resources WHERE public_token=? AND maintainer_opted_out=0",(token,)))
+        if tokens:checkpoint()
+        commit_catalog_batch(db,statements,{r['device_codename'] for r in rows if not r['maintainer_opted_out']},
+                             event=run_id,operation='withdraw',payload=chunk,revocations=tokens,
+                             revocation_reason='tg:withdraw')
+    result_rows=[r for r in result_rows if r['public_token'] not in removed]
     visible_devices=sorted({r['device_codename'] for r in result_rows if not r['maintainer_opted_out']})
-    for offset in range(0,len(visible_devices),50):
-        chunk=visible_devices[offset:offset+50]
-        db.execute('UPDATE devices SET phase2_roms_enabled=1 WHERE phase2_roms_enabled!=1 AND codename IN ('+','.join('?' for _ in chunk)+')',chunk)
+    disabled=[r['codename'] for r in select_in('devices','codename',visible_devices,'codename,phase2_roms_enabled')
+              if r['phase2_roms_enabled']!=1]
+    for offset in range(0,len(disabled),50):
+        chunk=disabled[offset:offset+50]
+        sql='UPDATE devices SET phase2_roms_enabled=1 WHERE phase2_roms_enabled!=1 AND codename IN ('+','.join('?' for _ in chunk)+')'
+        commit_catalog_batch(db,[(sql,chunk)],chunk,event=run_id,operation='enable',payload=chunk)
     resources_by_device={}
     for row in result_rows:
         tab='roms' if row['zone_type']=='free_rom' else 'recoveries'
         resources_by_device.setdefault(row['device_codename'],{}).setdefault(tab,[]).append(row['public_token'])
-    result={'resources_by_device':resources_by_device,'audit_run_id':run_id,'qualified_before_D1_device_check':len(products),'published_and_verified':len(result_rows),
+    result={'withdrawn_by_device':withdrawn,'resources_by_device':resources_by_device,'audit_run_id':run_id,'qualified_before_D1_device_check':len(products),'published_and_verified':len(result_rows),
             'withdrawn_previous_audit_records':len(withdrawals),
             'D1_rows_upserted':rows_upserted,
             'excluded_missing_production_device_or_quality':len(excluded),'enabled_devices':visible_devices,'signatures_verified':True,
@@ -360,7 +395,52 @@ def publish(out,db,key):
     return result
 
 
-def verify_site(out, client=None, sleeper=time.sleep):
+class _Pagination(HTMLParser):
+    def __init__(self, url, tab, page):
+        super().__init__()
+        self.url, self.tab, self.page = url, tab, page
+        self.next_pages = set()
+        self.legacy = False
+
+    def handle_data(self, data):
+        if 'More projects' in data:
+            self.legacy = True
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ('a', 'link'):
+            return
+        fields = dict(attrs)
+        href = fields.get('href')
+        if not href:
+            return
+        # HTMLParser already decoded &amp;. Never follow an untrusted origin.
+        target = urlsplit(urljoin(self.url, href))
+        base = urlsplit(self.url)
+        if (target.scheme, target.netloc, target.path) != (base.scheme, base.netloc, base.path):
+            return
+        query = parse_qs(target.query, keep_blank_values=True)
+        rel_next = 'next' in (fields.get('rel') or '').lower().split()
+        if query.get('tab', [self.tab] if rel_next else []) != [self.tab]:
+            return
+        values = query.get('rpage', [])
+        if not values and rel_next:
+            # A rel-only pager also signals another page. Request our own
+            # canonical rpage rather than forwarding arbitrary query data.
+            self.next_pages.add(self.page + 1)
+            return
+        if len(values) != 1 or not re.fullmatch('[1-9][0-9]{0,4}', values[0]):
+            if rel_next:raise RuntimeError('Invalid publication pagination')
+            return
+        page = int(values[0])
+        if page > self.page and (tag == 'a' or rel_next):
+            self.next_pages.add(page)
+        elif rel_next:
+            raise RuntimeError('Cyclic publication pagination')
+
+
+def verify_site(out, client=None, sleeper=time.sleep, *, max_pages=1000):
+    if type(max_pages) is not int or not 1 <= max_pages <= 1000:
+        raise ValueError('Invalid max_pages')
     import httpx
     out=Path(out)
     result=json.loads((out/'publication_result.json').read_text())
@@ -372,24 +452,38 @@ def verify_site(out, client=None, sleeper=time.sleep):
     client=client or httpx.Client(timeout=30,follow_redirects=False,headers={'User-Agent':'Mozilla/5.0 (compatible; FindMyROM publication verifier)'})
     checks=[]
     try:
-        for code in result['enabled_devices']:
+        withdrawn=result.get('withdrawn_by_device',{})
+        for code in dict.fromkeys([*result['enabled_devices'], *withdrawn]):
             tabs=result.get('resources_by_device',{}).get(code)
             if tabs is None:
                 tabs={}
-                for item in by_device[code]:
+                for item in by_device.get(code,[]):
                     tab='roms' if item['package']['taxonomy']['resource_type']=='rom' else 'recoveries'
                     tabs.setdefault(tab,[]).append(resource_token(item['package']))
-            for tab,tokens in tabs.items():
-                expected=set(tokens);url='https://findmyrom.com/devices/'+code+'?tab='+tab
+            for tab in dict.fromkeys([*tabs, *withdrawn.get(code,{})]):
+                expected=set(tabs.get(tab,[]))
+                forbidden=set(withdrawn.get(code,{}).get(tab,[]))
+                url='https://findmyrom.com/devices/'+code+'?tab='+tab
+                seen_urls=set()
                 for attempt in range(2):
                     observed=set()
-                    for page in range(1,1001):
-                        response=client.get(url+('&rpage='+str(page) if page>1 else ''));response.raise_for_status()
-                        observed.update(re.findall(r'/verify/(cr_[A-Za-z0-9_-]{10,13})(?![A-Za-z0-9_-])',response.text))
-                        if expected<=observed or 'More projects' not in response.text:break
-                    if expected<=observed:break
-                    if attempt==0:sleeper(35)
-                if not expected<=observed:raise RuntimeError('Published page token set mismatch for '+code)
+                    page=1
+                    while True:
+                        current=url+('&rpage='+str(page) if page>1 else '')
+                        if (attempt,current) in seen_urls or len(seen_urls)>=max_pages:
+                            raise RuntimeError('Incomplete publication pagination')
+                        seen_urls.add((attempt,current))
+                        response=client.get(current);response.raise_for_status()
+                        observed.update(re.findall(r'/verify/(cr_[A-Za-z0-9_-]{10,24})(?![A-Za-z0-9_-])',response.text))
+                        if expected<=observed and not forbidden:break
+                        links=_Pagination(current,tab,page)
+                        links.feed(response.text);links.close()
+                        if links.next_pages:page=min(links.next_pages)
+                        elif links.legacy:page+=1
+                        else:break
+                    if expected<=observed and not forbidden.intersection(observed):break
+                    if attempt==0 and len(seen_urls)<max_pages:sleeper(35)
+                    else:raise RuntimeError('Published page token set mismatch for '+code)
                 if not expected:continue
                 sample=sorted(expected)[0]
                 response=client.get('https://findmyrom.com/verify/'+sample);response.raise_for_status()

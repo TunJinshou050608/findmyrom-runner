@@ -24,6 +24,7 @@ from fmr_ingest_stock.download_refresh import (
 )
 
 from .locks import LockBusyError, acquire_file_lock
+from fmr_core.outbox import commit_catalog_batch
 from .outbox import DEFAULT_OUTBOX_BATCH_SIZE, OutboxSpool
 
 LEDGER_SCHEMA_SQL = """
@@ -426,6 +427,7 @@ def _build_batch_statements_and_ledger_updates(
     brand_names: Mapping[str, str],
     conn: sqlite3.Connection,
     db: D1Client | None = None,
+    touched: set[str] | None = None,
 ) -> tuple[
     list[tuple[str, Sequence[Any]]],
     list[tuple[Any, ...]],
@@ -674,6 +676,7 @@ def _build_batch_statements_and_ledger_updates(
         enrich_hash = spec.enrichment_sha256
         delivery_hash = delivery_hashes[ikey]
 
+        before = len(statements)
         if prior is None or prior.get("spec_sha256") != spec_hash:
             statements.append(
                 (
@@ -757,6 +760,8 @@ def _build_batch_statements_and_ledger_updates(
         elif not caps.has_firmware_delivery_specs:
             effective_delivery_hash = delivery_hash
 
+        if touched is not None and len(statements) > before:
+            touched.add(dev.codename)
         ledger_updates.append(
             (
                 ikey,
@@ -1017,8 +1022,12 @@ def _execute_publisher_locked(
             batch_dirty_map: dict[str, PublishSpecV1] = {}
             batch_touched_files: list[_PendingFileCursor] = []
             batch_touched_ids: set[int] = set()
+            # At most three package writes plus device, brand and outbox per
+            # distinct device. Reserve room BEFORE moving the durable cursor.
+            batch_devices = set()
+            batch_limit = batch_size
 
-            while cur_file_idx < len(pending_files) and len(batch_dirty_map) < batch_size:
+            while cur_file_idx < len(pending_files) and len(batch_dirty_map) < batch_limit:
                 if _should_stop_for_utc_rollover(
                     day_clock,
                     ts_clock,
@@ -1045,7 +1054,7 @@ def _execute_publisher_locked(
                     batch_touched_ids.add(cur_file_idx)
                     batch_touched_files.append(cursor)
 
-                while cur_spec_idx < len(cursor.specs) and len(batch_dirty_map) < batch_size:
+                while cur_spec_idx < len(cursor.specs) and len(batch_dirty_map) < batch_limit:
                     spec = cursor.specs[cur_spec_idx]
                     prior = ledger_map.get(spec.identity_key)
                     spec = _stable_sony_spec(spec, prior.get("delivery_sha256") if prior else None)
@@ -1067,6 +1076,9 @@ def _execute_publisher_locked(
                         skipped_unchanged += 1
                     else:
                         batch_dirty_map[spec.identity_key] = spec
+                        batch_devices.add(spec.device.codename)
+                        if 3 * (len(batch_dirty_map) + len(batch_devices)) + 6 > 100:
+                            batch_limit = len(batch_dirty_map)
                     cur_spec_idx += 1
                     cursor.staged_end = cur_spec_idx
 
@@ -1110,6 +1122,7 @@ def _execute_publisher_locked(
                     caps = _detect_d1_capabilities(db)
 
                 now_ts = ts_clock()
+                touched = set()
                 (
                     statements,
                     ledger_updates,
@@ -1127,12 +1140,19 @@ def _execute_publisher_locked(
                     now_ts=now_ts,
                     brand_names=brand_names,
                     conn=conn,
-                    db=db,
+                    db=db, touched=touched,
                 )
                 quarantined_4tuple_total += q4
 
                 if statements:
-                    db.execute_batch(statements)
+                    touched.update(code for code, _, _ in device_updates)
+                    if touched:
+                        commit_catalog_batch(db, statements, touched,
+                            event=[c.path.name for c in batch_touched_files], operation="stock",
+                            payload=[[row[:-1] for row in ledger_updates],
+                                     [row[:-1] for row in device_updates]])
+                    else:
+                        db.execute_batch(statements)  # brand-only maintenance
                     batches_committed += 1
 
                 if ledger_updates or brand_updates or device_updates:

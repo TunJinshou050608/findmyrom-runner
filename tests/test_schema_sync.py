@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from pathlib import Path
 
 CANONICAL_SCHEMA_SHA256 = "f5d10d21f18ff276efd7be657817c7c662cbb41d043956a6574a1cba4b66ec2e"
 
@@ -22,15 +23,15 @@ def test_schema_files_identical_hash():
     runner_hash = get_hash(runner_schema)
     core_hash = get_hash(core_schema)
     assert runner_hash == core_hash, "findmyrom-runner schema and fmr_core schema must be identical!"
-    assert runner_hash == CANONICAL_SCHEMA_SHA256, (
-        f"findmyrom-runner schema hash {runner_hash} does not match canonical SP01 hash {CANONICAL_SCHEMA_SHA256}!"
-    )
+    initial, separator, rest = Path(runner_schema).read_bytes().partition(b"\nCREATE TABLE IF NOT EXISTS catalog_outbox (")
+    outbox = separator[1:] + rest
+    assert hashlib.sha256(initial).hexdigest() == CANONICAL_SCHEMA_SHA256
+    assert hashlib.sha256(outbox).hexdigest() == "c07a2d1d6d1a4db75996fa87b3b721e4bf4558451fa58456d5109ae9533ff865"
 
     # Cross-repo check with Web migration (when Web repository is co-located)
     parent_dir = os.path.dirname(runner_dir)
     web_schema = os.path.join(parent_dir, "findmyrom-web", "migrations", "0001_initial_schema.sql")
 
     if os.path.exists(web_schema):
-        web_hash = get_hash(web_schema)
-        assert web_hash == runner_hash, "findmyrom-web schema and findmyrom-runner schema must be identical!"
-
+        assert Path(web_schema).read_bytes() == initial
+        assert Path(web_schema).with_name("0014_catalog_outbox.sql").read_bytes() == outbox

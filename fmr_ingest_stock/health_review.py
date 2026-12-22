@@ -20,6 +20,7 @@ import httpx
 from fmr_ingest_stock.probe_headers import UncertainProbe, probe_size
 
 from fmr_core import download_health_schema, firmware_metadata_schema
+from fmr_core.outbox import commit_catalog_batch
 from fmr_core.crypto import generate_public_token, sign_firmware
 from fmr_core.extraction_policy import extraction_eligible
 from fmr_core.publish_spec import canonical_version_str
@@ -716,6 +717,12 @@ def _attempt_auto_heal_firmware(
                 rep_token = ""
                 rep_ver = ""
                 for idx, rel in enumerate(newer):
+                    if rel.device_codename != row["device_codename"]:
+                        raise ValueError("Replacement belongs to a different device")
+                    # Publish overflow independently. Only the final transaction
+                    # supersedes the old token after its replacement exists.
+                    if len(db.writes) >= 90:
+                        db.commit("replacement")
                     up_token, up_ver = _upsert_replacement_release(
                         db, rel=rel, brand_id=brand_id, private_key_hex=private_key_hex, now_sec=now_sec
                     )
@@ -805,6 +812,25 @@ def _attempt_auto_heal_firmware(
     return False
 
 
+class _ReviewBatch:
+    """Buffer one review decision. All queries precede its corresponding write."""
+    def __init__(self, db, row):
+        self.db = db
+        self.query = db.query
+        self.event = [row["public_token"], row["line"], row["review_epoch"]]
+        self.slug = row["device_codename"]
+        self.writes = []
+
+    def execute(self, sql, params):
+        self.writes.append((sql, params))
+
+    def commit(self, operation, revoked=()):
+        commit_catalog_batch(self.db, self.writes, [self.slug] if self.slug else [],
+                             event=self.event, operation=operation, payload=self.writes,
+                             revocations=revoked)
+        self.writes.clear()
+
+
 def run_health_review(
     db: Any,
     *,
@@ -820,7 +846,7 @@ def run_health_review(
     rows = db.query(
         """
         SELECT
-          h.public_token, h.line, h.brand_id, h.target_host, h.last_probe_outcome,
+          h.public_token, h.line, h.brand_id, h.target_host, h.last_probe_outcome, h.updated_at AS review_epoch,
           h.consecutive_failures, h.recent_reports, h.recent_bounces, h.review_reason,
           f.device_codename, f.model_code, f.region_code, f.version_str, f.package_type,
           f.original_official_url, f.fast_cdn_url,
@@ -879,8 +905,10 @@ def run_health_review(
             )
 
             if should_heal:
+                batch = _ReviewBatch(db, row)
+                superseded = len(summary["superseded_healed"])
                 if token.startswith("fw_") and _attempt_auto_heal_firmware(
-                    db,
+                    batch,
                     http,
                     row=row,
                     brand_id=brand_id,
@@ -894,10 +922,14 @@ def run_health_review(
                     summary=summary,
                     traffic=traffic,
                 ):
+                    if len(summary["superseded_healed"]) > superseded:
+                        batch.commit("superseded", [token])
+                    else:
+                        batch.commit("heal")
                     continue
                 if token.startswith("fw_"):
                     meta_json, content_hash = _build_unavailable_metadata(row, res.reason)
-                    db.execute(
+                    batch.execute(
                         """
                         INSERT INTO firmware_metadata (public_token, metadata_json, content_hash, updated_at)
                         VALUES (?, ?, ?, ?)
@@ -908,7 +940,7 @@ def run_health_review(
                         """,
                         (token, meta_json, content_hash, now_sec),
                     )
-                db.execute(
+                batch.execute(
                     """
                     UPDATE download_health
                     SET needs_review = 0,
@@ -919,6 +951,7 @@ def run_health_review(
                     """,
                     (now_sec, now_sec, token, line),
                 )
+                batch.commit("unavailable", [token])
                 summary["marked_unavailable"].append(
                     {
                         "token": token,

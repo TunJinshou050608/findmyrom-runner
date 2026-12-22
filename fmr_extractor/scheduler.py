@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import httpx
+from fmr_core.outbox import commit_catalog_batch
 from fmr_core.crypto import generate_public_token, sign_boot_image
 from fmr_ingest_stock.common import private_key
 from .patcher import safe_component, validate_and_compress_partition, patched_variants
@@ -149,11 +150,14 @@ def run_extraction_batch(
         try:
             images = future.result()
             statements = []
+            touched = {row["device_codename"]}
             for image in images:
                 old = db_client.query(
-                    "SELECT public_token FROM extracted_boot_images WHERE firmware_id=? AND partition_name=? AND variant_type=?",
+                    "SELECT public_token,device_codename FROM extracted_boot_images WHERE firmware_id=? AND partition_name=? AND variant_type=?",
                     (row["id"], image["partition_name"], image["variant_type"]),
                 )
+                if old:
+                    touched.add(old[0]["device_codename"])
                 token = old[0]["public_token"] if old else generate_public_token("bt")
                 image.update(
                     public_token=token,
@@ -188,7 +192,8 @@ def run_extraction_batch(
                     ),
                 ]
             )
-            db_client.execute_batch(statements)
+            commit_catalog_batch(db_client, statements, touched, event=[row["id"], row["updated_at"]],
+                                 operation="archive", payload=statements[:-1])
             stats["succeeded"] += 1
         except VaultAuthError:
             stop.set()

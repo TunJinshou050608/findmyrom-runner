@@ -27,10 +27,14 @@ def verify_control(body, signature, secret, now=None):
 
 
 class PreparedImages:
+    RECEIPT_TTL = 1800
+    MAX_TRACKED = 4096
+
     def __init__(self, server):
         self.server = server
         self.lock = threading.RLock()
         self.jobs = {}
+        self.receipts = {}
         self.closed = threading.Event()
         threading.Thread(target=self._reaper, daemon=True).start()
 
@@ -42,38 +46,72 @@ class PreparedImages:
     def _reaper(self):
         while not self.closed.wait(5):
             self.expire()
+        while self.job is not None:
+            self.expire()
+            time.sleep(0.1)
 
-    def _dispose(self, item):
-        item['cancel'].set()
+    def _dispose(self, item, terminal):
         if item['file'] is not None:
             item['file'].close()
             item['file'] = None
-        if not item['released']:
-            item['released'] = True
-            self.server.slot.release()
-        self.jobs.pop(item['id'], None)
+        self.server.slot.release()
+        self.jobs.pop(item['id'])
+        receipt = dict(state=terminal, status=terminal, bytes=item['bytes'], total=item['total'],
+                       sha256=item['sha256'] if terminal == 'ready' else None,
+                       error_code=item.get('error_code') if terminal == 'failed' else None)
+        self.receipts[item['id']] = (time.monotonic() + self.RECEIPT_TTL, receipt)
 
     def expire(self):
         with self.lock:
             now = time.monotonic()
+            for key, (deadline, _) in list(self.receipts.items()):
+                if now >= deadline:
+                    del self.receipts[key]
             for item in list(self.jobs.values()):
-                if item['state'] == 'preparing' and (now - item['seen'] > 120 or now - item['started'] > 480):
-                    item['cancel'].set()  # Producer closes its own file/decoder.
-                elif item['state'] in {'ready', 'failed'} and now > item['deadline']:
-                    self._dispose(item)
+                # Only a different thread can establish producer exit. No
+                # terminal receipt while a decoder/context manager unwinds.
+                if item['state'] in ('preparing', 'cancelling'):
+                    if item['worker'].is_alive():
+                        if now - item['seen'] > 120 or now - item['started'] > 480:
+                            item['cancel'].set()
+                            item['state'] = 'cancelling'
+                        continue
+                    if item['cancel'].is_set():
+                        self._dispose(item, 'cancelled')
+                        continue
+                    if item['file'] is None:
+                        self._dispose(item, 'failed')
+                        continue
+                    item['state'] = 'ready'
+                if item['state'] == 'ready' and now > item['deadline']:
+                    self._dispose(item, 'ready')
+
+    def known(self, job_id):
+        with self.lock:
+            self.expire()
+            return job_id in self.jobs or job_id in self.receipts
 
     def start(self, job):
-        self.expire()
         with self.lock:
-            if job['id'] in self.jobs or not self.server.slot.acquire(False):
+            if self.known(job['id']) or self.closed.is_set():
+                return False
+            # Apply backpressure rather than evicting unexpired receipts.
+            if len(self.jobs) + len(self.receipts) >= self.MAX_TRACKED:
                 return False
             now = time.monotonic()
             item = dict(id=job['id'], state='preparing', bytes=0, total=None, sha256=None,
-                        file=None, started=now, seen=now, deadline=now+480,
-                        cancel=threading.Event(), released=False)
+                        file=None, started=now, seen=now, deadline=now+480, cancel=threading.Event())
             item['filename'] = re.sub(r'[^A-Za-z0-9_.-]', '_', f"{job['device']}_{job['version']}_{job['partition']}.img")[-180:]
+            item['worker'] = threading.Thread(target=self._produce, args=(item, job), daemon=True)
+            if not self.server.slot.acquire(False):
+                return False
             self.jobs[job['id']] = item
-            threading.Thread(target=self._produce, args=(item, job), daemon=True).start()
+            try:
+                item['worker'].start()
+            except Exception:
+                del self.jobs[job['id']]
+                self.server.slot.release()
+                raise
             return True
 
     def _produce(self, item, job):
@@ -103,7 +141,7 @@ class PreparedImages:
             with self.lock:
                 if item['cancel'].is_set():
                     raise TimeoutError('Preparation cancelled')
-                item.update(state='ready', file=output, total=item['bytes'], sha256=digest.hexdigest(), deadline=time.monotonic()+300)
+                item.update(file=output, total=item['bytes'], sha256=digest.hexdigest(), deadline=time.monotonic()+300)
                 output = None
         except Exception as exc:
             # Only bounded diagnostics are exposed to the holder of this job's signed ticket.
@@ -113,32 +151,31 @@ class PreparedImages:
             elif getattr(exc,'response',None) is not None:
                 reason='UpstreamHTTP_'+str(exc.response.status_code)
             with self.lock:
-                item.update(state='failed', sha256=None, error_code=reason, deadline=time.monotonic()+30)
-                if not item['released']:
-                    item['released'] = True
-                    self.server.slot.release()
+                item['error_code'] = reason
         finally:
             if output is not None:
                 output.close()
-            if item['cancel'].is_set():
-                with self.lock:
-                    self._dispose(item)
 
-    def status(self, job_id):
-        self.expire()
+    def status(self, job_id, *, retained=False):
         with self.lock:
+            self.expire()
             item = self.jobs.get(job_id)
             if item is None:
+                record = self.receipts.get(job_id)
+                if record and (retained or record[1]['state'] != 'ready'):
+                    return record[1].copy()
                 return None
             item['seen'] = time.monotonic()
             elapsed = max(time.monotonic()-item['started'], 0.001)
-            return dict(state=item['state'], bytes=item['bytes'], total=item['total'], error_code=item.get('error_code'),
+            state = 'cancelling' if item['cancel'].is_set() else item['state']
+            return dict(state=state, status=state, bytes=item['bytes'], total=item['total'], error_code=item.get('error_code'),
                         bytes_per_second=int(item['bytes']/elapsed),
                         sha256=item['sha256'] if item['state']=='ready' else None)
 
     @contextlib.contextmanager
     def claim(self, job_id):
         with self.lock:
+            self.expire()
             item = self.jobs.get(job_id)
             if item is None or item['state'] != 'ready' or time.monotonic() > item['deadline']:
                 raise ValueError('Image expired or not ready')
@@ -147,16 +184,23 @@ class PreparedImages:
             yield item
         finally:
             with self.lock:
-                self._dispose(item)
+                self._dispose(item, 'cancelled' if item['cancel'].is_set() else 'ready')
 
     def cancel(self, job_id):
         with self.lock:
+            self.expire()
             item = self.jobs.get(job_id)
             if item is None:
-                return
-            item['cancel'].set()
-            if item['state'] in {'ready', 'failed'}:
-                self._dispose(item)
+                return self.status(job_id, retained=True)
+            if item['state'] == 'ready':
+                self._dispose(item, 'ready')
+            else:
+                item['cancel'].set()
+                # A download owns the file and slot through claim.__exit__.
+                if item['state'] == 'downloading':
+                    return dict(state='cancelling', status='cancelling')
+                item['state'] = 'cancelling'
+            return self.status(job_id, retained=True)
 
     def close(self):
         self.closed.set()

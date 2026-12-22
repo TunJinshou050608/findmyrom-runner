@@ -146,3 +146,18 @@ CREATE INDEX IF NOT EXISTS idx_fw_queue ON stock_firmwares(extract_status, extra
 CREATE INDEX IF NOT EXISTS idx_boot_search ON extracted_boot_images(device_codename, version_str, partition_name);
 CREATE INDEX IF NOT EXISTS idx_custom_alpha ON custom_resources(device_codename, zone_type, project_name ASC);
 CREATE INDEX IF NOT EXISTS idx_custom_pop ON custom_resources(device_codename, zone_type, (ext_download_count + site_click_count) DESC);
+
+CREATE TABLE IF NOT EXISTS catalog_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enqueue_key TEXT NOT NULL UNIQUE,
+  entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, device_slug TEXT,
+  reason TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  published_rev TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT, coalesced_at INTEGER, claim TEXT, lease_until INTEGER
+);
+CREATE INDEX IF NOT EXISTS catalog_dirty ON catalog_outbox(id) WHERE published_rev IS NULL;
+CREATE TABLE IF NOT EXISTS resource_revocations (
+  resource TEXT PRIMARY KEY, revoked INTEGER NOT NULL CHECK(revoked IN (0,1)),
+  reason TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);

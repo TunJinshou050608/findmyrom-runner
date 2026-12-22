@@ -148,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, code, message):
         payload = message.encode()
         self.send_response(code)
-        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Type', 'application/json' if message.startswith('{') else 'text/plain; charset=utf-8')
         self.send_header('Content-Length', str(len(payload)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Connection', 'close')
@@ -164,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, 'Not found')
 
     def do_POST(self):
-        if self.path not in {'/v1/extract', '/v1/prepare', '/v1/job'}:
+        if self.path not in {'/v1/extract', '/v1/prepare', '/v1/job', '/v1/status', '/v1/cancel'}:
             return self.reply(404, 'Not found')
         length = self.headers.get('Content-Length', '')
         if (self.headers.get('Transfer-Encoding') or not length.isdecimal()
@@ -174,21 +174,25 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(int(length))
             if len(body) != int(length):
                 raise ValueError('Truncated job')
-            if self.path == '/v1/job':
+            if self.path in {'/v1/job', '/v1/status', '/v1/cancel'}:
                 control = verify_control(body, self.headers.get('X-FMR-Signature', ''), self.server.secret)
-                return self.control(control)
-            job = verify_job(body, self.headers.get('X-FMR-Signature', ''), self.server.secret)
+                if self.path != '/v1/job' and self.path != '/v1/' + control['op']:
+                    return self.reply(403, 'Forbidden')
+            else:
+                job = verify_job(body, self.headers.get('X-FMR-Signature', ''), self.server.secret)
         except Exception:
             return self.reply(403, 'Forbidden')
+        if self.path in {'/v1/job', '/v1/status', '/v1/cancel'}:
+            return self.control(control)
         if self.path == '/v1/prepare':
             if job['partition']=='full':return self.reply(422,'Complete packages are streamed without storage')
             with self.server.lock:
                 now = int(time.time())
                 self.server.replays = {k: exp for k, exp in self.server.replays.items() if exp >= now}
-                if job['id'] in self.server.replays:
+                if job['id'] in self.server.replays or self.server.prepared.known(job['id']):
                     return self.reply(409, 'Request already used')
                 if not self.server.prepared.start(job):
-                    return self.reply(429, 'Extraction server busy')
+                    return self.reply(429, json.dumps({'error': 'busy', 'status': 'busy'}))
                 self.server.replays[job['id']] = job['expires']
             return self.reply(202, json.dumps({'state': 'preparing'}))
         full = job['partition'] == 'full'
@@ -258,12 +262,11 @@ class Handler(BaseHTTPRequestHandler):
             slot.release()
 
     def control(self, data):
-        if data['op'] == 'status':
-            result = self.server.prepared.status(data['id'])
+        if data['op'] in ('status', 'cancel'):
+            manager = self.server.prepared
+            result = (manager.cancel(data['id']) if data['op'] == 'cancel'
+                      else manager.status(data['id'], retained=True))
             return self.reply(200, json.dumps(result)) if result else self.reply(404, 'Job expired')
-        if data['op'] == 'cancel':
-            self.server.prepared.cancel(data['id'])
-            return self.reply(200, '{}')
         started = False
         try:
             with self.server.prepared.claim(data['id']) as item:
