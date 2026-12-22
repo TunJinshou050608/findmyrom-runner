@@ -40,7 +40,7 @@ def verify_job(body, signature, secret, now=None):
     expected = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         raise ValueError('Invalid authentication')
-    if (job.get('schema') != 1 or job.get('brand') not in BRANDS
+    if (job.get('schema') not in (1, 2) or job.get('brand') not in BRANDS
             or (job.get('partition') not in {'boot', 'init_boot', 'recovery'}
                 and not (job.get('partition')=='full' and job.get('brand')=='samsung' and job.get('package_type')=='samsung_encrypted'))
             or job.get('package_type') not in {'factory_zip', 'recovery_zip', 'samsung_zip', 'samsung_encrypted'}
@@ -145,12 +145,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass  # Never log request bodies, source URLs, signatures or credentials.
 
-    def reply(self, code, message):
+    def reply(self, code, message, *, registry=None):
         payload = message.encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json' if message.startswith('{') else 'text/plain; charset=utf-8')
         self.send_header('Content-Length', str(len(payload)))
         self.send_header('Cache-Control', 'no-store')
+        if registry:
+            self.send_header('X-FMR-Registry', registry)
         self.send_header('Connection', 'close')
         if code == 429:
             self.send_header('Retry-After', '20')
@@ -160,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/v1/capabilities':
-            return self.reply(200, json.dumps({'schema': 4, 'samsung_full_stream': True, 'samsung_exact_builds': True, 'prepared_downloads': True, 'brands': sorted(BRANDS), 'partitions': ['boot', 'init_boot', 'recovery']}))
+            return self.reply(200, json.dumps({'schema': 4, 'samsung_full_stream': True, 'samsung_exact_builds': True, 'prepared_downloads': True, 'prepare_registry': 2, 'brands': sorted(BRANDS), 'partitions': ['boot', 'init_boot', 'recovery']}))
         self.reply(404, 'Not found')
 
     def do_POST(self):
@@ -180,6 +182,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(403, 'Forbidden')
             else:
                 job = verify_job(body, self.headers.get('X-FMR-Signature', ''), self.server.secret)
+                if job['schema'] == 2 and (self.path != '/v1/prepare' or
+                                           job.get('registry') != self.server.prepared.registry):
+                    raise ValueError('Wrong registry')
         except Exception:
             return self.reply(403, 'Forbidden')
         if self.path in {'/v1/job', '/v1/status', '/v1/cancel'}:
@@ -191,7 +196,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.replays = {k: exp for k, exp in self.server.replays.items() if exp >= now}
                 if job['id'] in self.server.replays or self.server.prepared.known(job['id']):
                     return self.reply(409, 'Request already used')
-                if not self.server.prepared.start(job):
+                try:
+                    accepted = self.server.prepared.start(job)
+                except TimeoutError:
+                    return self.reply(403, 'Expired prepare')
+                if not accepted:
                     return self.reply(429, json.dumps({'error': 'busy', 'status': 'busy'}))
                 self.server.replays[job['id']] = job['expires']
             return self.reply(202, json.dumps({'state': 'preparing'}))
@@ -262,8 +271,20 @@ class Handler(BaseHTTPRequestHandler):
             slot.release()
 
     def control(self, data):
+        manager = self.server.prepared
+        if data['op'] == 'registry':
+            return self.reply(200, json.dumps(dict(schema=2, registry=manager.registry, id=data['id'])))
+        if 'registry' in data and data['registry'] != manager.registry:
+            return self.reply(409, 'Wrong registry')
         if data['op'] in ('status', 'cancel'):
-            manager = self.server.prepared
+            if data['op'] == 'status' and 'registry' in data:
+                with manager.lock:
+                    result = manager.status(data['id'], retained=True)
+                    deadline = data.get('prepareExpires')
+                    expired = type(deadline) is int and int(time.time()) > deadline
+                if result:
+                    return self.reply(200, json.dumps(result))
+                return self.reply(404, 'Job expired', registry=manager.registry if expired else None)
             result = (manager.cancel(data['id']) if data['op'] == 'cancel'
                       else manager.status(data['id'], retained=True))
             return self.reply(200, json.dumps(result)) if result else self.reply(404, 'Job expired')

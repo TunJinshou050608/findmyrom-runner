@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from .streaming_probe import LIMITS
 
 
@@ -21,7 +22,7 @@ def verify_control(body, signature, secret, now=None):
     expected = hmac.new(secret.encode(), b'token=extract-job:' + body + f'&exp={expires}'.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         raise ValueError('Invalid authentication')
-    if data.get('op') not in {'status', 'download', 'cancel'} or not re.fullmatch('[0-9a-f-]{36}', data.get('id', '')):
+    if data.get('op') not in {'registry', 'status', 'download', 'cancel'} or not re.fullmatch('[0-9a-f-]{36}', data.get('id', '')):
         raise ValueError('Invalid control')
     return data
 
@@ -32,6 +33,7 @@ class PreparedImages:
 
     def __init__(self, server):
         self.server = server
+        self.registry = uuid.uuid4().hex
         self.lock = threading.RLock()
         self.jobs = {}
         self.receipts = {}
@@ -103,6 +105,10 @@ class PreparedImages:
                         file=None, started=now, seen=now, deadline=now+480, cancel=threading.Event())
             item['filename'] = re.sub(r'[^A-Za-z0-9_.-]', '_', f"{job['device']}_{job['version']}_{job['partition']}.img")[-180:]
             item['worker'] = threading.Thread(target=self._produce, args=(item, job), daemon=True)
+            # Authentication precedes registration and may have stalled. This lock
+            # also protects status(), so no negative lookup can interleave here.
+            if int(time.time()) > job['expires']:
+                raise TimeoutError('Expired prepare')
             if not self.server.slot.acquire(False):
                 return False
             self.jobs[job['id']] = item

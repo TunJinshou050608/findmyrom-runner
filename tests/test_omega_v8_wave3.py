@@ -491,3 +491,56 @@ def test_terminal_cancel_keeps_receipt_without_image(relay,state,size):
         assert code==200 and data['state']==data['status']==state
     assert relay.prepared.job is None and relay.slot.acquire(False)
     assert post(relay,'/v1/job',op='download')[0]==409
+
+
+def test_delayed_authenticated_prepare_cannot_register_after_negative_status(relay, monkeypatch):
+    # Hold the authenticated HTTP handler just before it enters the registry.
+    from fmr_extractor import prepared, service
+    clock = SimpleNamespace(now=100, monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(service, 'time', clock)
+    monkeypatch.setattr(prepared, 'time', clock)
+    entered, resume, launched = threading.Event(), threading.Event(), threading.Event()
+    original = relay.prepared.start
+
+    def paused(job):
+        entered.set()
+        assert resume.wait(5)
+        return original(job)
+
+    def unexpected(_):
+        launched.set()
+        raise AssertionError('producer launched after negative status')
+
+    relay.opener = unexpected
+    monkeypatch.setattr(relay.prepared, 'start', paused)
+    code, _, probe = post(relay, '/v1/job', op='registry', expires=190)
+    assert code == 200 and probe['schema'] == 2
+    registry = probe['registry']
+    reply = []
+    thread = threading.Thread(target=lambda: reply.append(post(
+        relay, '/v1/prepare', schema=2, registry=registry, expires=190)))
+    thread.start()
+    try:
+        assert entered.wait(2)
+        clock.now = 311
+        code, headers, _ = post(relay, '/v1/job', op='status', registry=registry,
+                                prepareExpires=190, expires=401)
+        assert code == 404 and ('X-FMR-Registry: ' + registry).encode() in headers
+    finally:
+        resume.set()
+        thread.join(timeout=2)
+    assert reply[0][0] == 403
+    assert not launched.is_set() and not relay.prepared.known(probe['id'])
+    assert relay.slot.acquire(False)
+
+
+def test_registry_binding_rejects_other_instance_and_early_negative(relay):
+    registry = relay.prepared.registry
+    other = 'f'*32 if registry != 'f'*32 else '0'*32
+    assert post(relay, '/v1/prepare', schema=2, registry=other)[0] == 403
+    assert post(relay, '/v1/job', op='status', registry=other)[0] == 409
+    code, headers, _ = post(relay, '/v1/job', op='status', registry=registry,
+                            prepareExpires=int(time.time())+60)
+    assert code == 404 and b'X-FMR-Registry' not in headers
+    assert relay.slot.acquire(False)
