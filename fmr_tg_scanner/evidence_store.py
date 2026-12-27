@@ -245,6 +245,7 @@ class EvidenceStore(SQLiteDB):
         enqueue_for_cleaning: bool = True,
         initial_status: str | None = None,
         process_version: str = EVIDENCE_SCHEMA_VERSION,
+        compare_snapshot: bool = False,
     ) -> dict[str, Any]:
         """Atomically persist a raw TG message and enqueue it into tg_cleaning_queue in one transaction.
 
@@ -265,11 +266,26 @@ class EvidenceStore(SQLiteDB):
         rev_hash = compute_content_revision_hash(message)
         body_hash = compute_shared_body_hash(message)
 
+        extra = (",raw_text,attachment_names_json,link_items_json,reply_context_json,shared_body_hash"
+                 if compare_snapshot else "")
         existing = self.query(
-            "SELECT content_revision_hash, content_revision_no, process_status, first_observed_at "
+            f"SELECT content_revision_hash, content_revision_no, process_status, first_observed_at{extra} "
             "FROM tg_raw_messages WHERE post_key=?",
             (post_key,),
         )
+        if existing and compare_snapshot:
+            # Older search projections omitted URLs and replies from their
+            # hashes while retaining them in the source row. Compare the actual
+            # observation first. Do not requeue an unchanged legacy revision.
+            row = existing[0]
+            saved = dict(text=row['raw_text'], attachment_names=json.loads(row['attachment_names_json']),
+                         link_items=json.loads(row['link_items_json']), **json.loads(row['reply_context_json']))
+            if compute_content_revision_hash(saved) == rev_hash:
+                rev_hash, body_hash = row['content_revision_hash'], row['shared_body_hash']
+            elif row['content_revision_hash'] == rev_hash:
+                # Removing the last link can equal the historical, link-free
+                # projection. Distinguish that transition for snapshot sync.
+                rev_hash = hashlib.sha256(('observed-revision-v2:' + rev_hash).encode()).hexdigest()
         if existing and existing[0]["content_revision_hash"] == rev_hash:
             return {
                 "post_key": post_key,

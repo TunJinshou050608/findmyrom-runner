@@ -11,7 +11,7 @@ import time
 
 from ..attributed_extractor import TransientLLMError, normalize_and_verify_extraction
 from ..traffic import watch
-from . import DashScope, fetch, MODEL, payload, _Paused
+from . import DashScope, fetch, MODEL, payload, InvalidResponseReason, _Paused
 from .structured import extract, payment_text
 from .paid import access
 
@@ -23,6 +23,12 @@ _WITHDRAW = re.compile(
 )
 # Persist cooldown across cycles within a single local_runtime process.
 _resume = 0.0
+
+
+class _InvalidModel(TransientLLMError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__('qwen_invalid_' + reason.value.removeprefix('model_'))
 
 
 class QwenClient:
@@ -37,6 +43,7 @@ class QwenClient:
         if self.mode not in ('realtime','batch'):
             raise ValueError('invalid FMR_QWEN_MODE')
         self.billing = Counter()
+        self.invalid_responses = Counter()
         self.verifications = set()
         self.requests = 0
         self.retry_after = 0
@@ -64,7 +71,7 @@ class QwenClient:
         if not isinstance(raw, dict) or not all(
             type(raw.get(k)) is bool for k in ('release','withdrawn','stock','paid','gsi')
         ):
-            raise TransientLLMError('qwen_invalid_schema')
+            raise _InvalidModel(InvalidResponseReason.MODEL_SCHEMA)
         if raw['withdrawn']:
             confirmed = bool(msg.get('channel_username') and _WITHDRAW.search(msg['raw_text']))
             n = self.normalize(dict(is_release=False, is_withdrawal=confirmed), msg)
@@ -82,7 +89,7 @@ class QwenClient:
         n, holds, channel = extract(raw, msg, self.lookup, self.profile_for(msg), self.normalize)
         if n is None:
             if not holds or 'schema' in holds:
-                raise TransientLLMError('qwen_invalid_selection')
+                raise _InvalidModel(InvalidResponseReason.MODEL_SELECTION)
             n = self.normalize(dict(is_release=False), msg)
         if holds:
             n.update(decision='evidence_review', decision_reason=holds[0])
@@ -96,22 +103,43 @@ class QwenClient:
     async def _batch(self, messages, budget):
         global _resume
         async with DashScope(self.key) as api:
-            async def request(body):
-                if api.requests >= budget:
-                    raise _Paused('verification_budget_exhausted')
-                raw, usage = await api(body)
-                self.meter(charge(usage, 'realtime'))
-                return raw, usage
+            self.invalid_responses.clear()
 
             async def one(msg):
+                response_reason = InvalidResponseReason.UNCLASSIFIED
+
+                def diagnose(reason):
+                    nonlocal response_reason
+                    response_reason = reason
+
+                async def request(body):
+                    if api.requests >= budget:
+                        raise _Paused('verification_budget_exhausted')
+                    diagnose(InvalidResponseReason.UNCLASSIFIED)
+                    raw, usage = await api(body, diagnose=diagnose)
+                    try:
+                        amount = charge(usage, 'realtime')
+                    except ValueError:
+                        diagnose(InvalidResponseReason.USAGE)
+                        raise
+                    self.meter(amount)
+                    return raw, usage
+
                 error, raw, usage = await fetch(msg, self.lookup, self.profile_for(msg), request,
                                                 verification=msg["post_key"] in self.verifications)
                 if not error:
                     try:
                         self.resolve(msg, raw)
+                    except _InvalidModel as exc:
+                        if response_reason is InvalidResponseReason.UNCLASSIFIED:
+                            diagnose(exc.reason)
+                        error = 'invalid_response'
                     except (TransientLLMError, TypeError, KeyError, ValueError, AttributeError,
                             IndexError, RecursionError):
+                        diagnose(InvalidResponseReason.MODEL_VALIDATION)
                         error = 'invalid_response'
+                if error == 'invalid_response':
+                    self.invalid_responses[response_reason] += 1
                 return dict(post_key=msg['post_key'], ok=not error, error=error,
                             raw_model=None if error else raw, usage=usage)
 

@@ -107,7 +107,9 @@ def test_device_proof_stock_filter_and_unknown_authorship(tmp_path):
     assert len(db.query('SELECT * FROM tg_search_records'))==1;db.close()
 
 
-def test_cold_discovery_produces_resource_and_restart_reuses_state(tmp_path,monkeypatch):
+@pytest.mark.parametrize("stage",["off","full"])
+def test_cold_discovery_produces_resource_and_restart_reuses_state(tmp_path,monkeypatch,stage):
+    monkeypatch.setattr('fmr_tg_scanner.cadence.rollout',lambda:stage)
     from fmr_tg_scanner.search_engine import run
     monkeypatch.setenv('FMR_TEST_NO_SLEEP','1');requests=[];phase=[0]
     def response(req):
@@ -123,6 +125,10 @@ def test_cold_discovery_produces_resource_and_restart_reuses_state(tmp_path,monk
     def factory(*args,**kwargs):return SearchHTTP(*args,**kwargs,client=httpx.Client(transport=httpx.MockTransport(response)))
     first=run(tmp_path,['alioth'],max_requests=40,max_seconds=30,http_factory=factory)
     assert first['new_qualified_products']==2 and first['packages']==2
+    if stage=='full':
+        db=SearchStore(tmp_path/'search.sqlite')
+        assert db.query('SELECT max(content_revision_no) AS n FROM tg_raw_messages')[0]['n']==1
+        db.close()
     assert first['D1_requests']==0 and first['llm_calls']==0
     assert all('sourceforge.net' not in url for url in requests)
     db=SearchStore(tmp_path/'search.sqlite')

@@ -454,6 +454,8 @@ def clean_v2_once(
             if qwen:
                 llm_results = client.extract_batch(messages, max_llm_calls)
                 counts["qwen_requests"] = client.requests
+                for reason, count in client.invalid_responses.items():
+                    counts[f"qwen_invalid_response_{reason.value}"] += count
                 counts["llm_budget_deferred"] += len(messages) - len(llm_results)
                 retry_cooldown_seconds = max(retry_cooldown_seconds, client.retry_after)
             else:

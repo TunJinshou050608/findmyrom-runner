@@ -39,6 +39,9 @@ def queue(tmp_path, monkeypatch):
         assert replies, "unexpected extra request"
         result = replies.pop(0)
         request = httpx.Request("POST", url)
+        if isinstance(result, httpx.Response):
+            result.request = request
+            return result
         if isinstance(result, int):
             return httpx.Response(result, request=request)
         return httpx.Response(200, request=request, json={
@@ -290,3 +293,51 @@ def test_invalid_response_moves_backlog_to_bounded_queue(tmp_path):
         assert not store.fetch_backlog_batch()
         assert not store.fetch_due_cleaning_batch(now=910)
         assert len(store.fetch_due_cleaning_batch(now=911)) == 1
+
+
+@pytest.mark.parametrize("reason,reply,expected_calls,metered", [
+    ("provider_json", httpx.Response(200, text="test-private-body"), 1, 0),
+    ("provider_envelope", httpx.Response(200, json={"provider": "test-private-body"}), 1, 0),
+    ("provider_usage", httpx.Response(200, json={"usage": {"prompt_tokens": "test-private-body"}}), 1, 0),
+    ("provider_envelope", httpx.Response(200, json={
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20}, "choices": [],
+    }), 1, 1),
+    ("finish_length", "length", 1, 1),
+    ("finish_other", "test-private-body", 1, 1),
+    ("unexpected_reasoning", None, 1, 1),
+    ("model_json", httpx.Response(200, json={
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+        "choices": [{"finish_reason": "stop", "message": {"content": "test-private-body"}}],
+    }), 1, 1),
+    ("model_schema", {"private": "test-private-body"}, 2, 2),
+    ("model_selection", dict(FACTS, targets="test-private-body"), 1, 1),
+])
+def test_invalid_response_reason_is_aggregate_and_preserves_retry(
+    queue, reason, reply, expected_calls, metered,
+):
+    run, db, calls, replies = queue
+    if reply is None or isinstance(reply, str):
+        message = {"content": json.dumps(FACTS)}
+        if reply is None:
+            message["reasoning_content"] = "test-private-body"
+        reply = httpx.Response(200, json={
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            "choices": [{"finish_reason": reply or "stop", "message": message}],
+        })
+    replies.extend([reply] * expected_calls)
+    with pytest.raises(TransientLLMError, match="invalid_response"):
+        run(_base_msg("channel_a", 10, TEXT))
+    assert len(calls) == expected_calls
+    serialized = (db.parents[2] / "v2-clean-latest.json").read_text()
+    assert "test-private-body" not in serialized
+    report = json.loads(serialized)
+    assert {key: value for key, value in report["counts"].items()
+            if key.startswith("qwen_invalid_response_")} == {f"qwen_invalid_response_{reason}": 1}
+    assert report["billing"].get("realtime_requests", 0) == metered
+    assert report["token_usage"].get("total_tokens", 0) == 70 * metered
+    with closing(EvidenceStore(db)) as store:
+        assert store.query("SELECT status, attempts, last_error FROM tg_cleaning_queue") == [
+            {"status": "retry_wait", "attempts": 1, "last_error": "invalid_response"},
+        ]
+        assert not store.query("SELECT * FROM tg_extraction_ledger")
+        assert not store.query("SELECT * FROM tg_publish_outbox")

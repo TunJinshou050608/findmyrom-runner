@@ -4,11 +4,29 @@ import json
 import time
 from collections import Counter
 from email.utils import parsedate_to_datetime
+from enum import Enum
 
 import httpx
 
 from .realtime import payload, required, MODEL
 from .provider import assess, usage_stats
+
+
+class InvalidResponseReason(Enum):
+    PROVIDER_JSON = 'provider_json'
+    PROVIDER_ENVELOPE = 'provider_envelope'
+    USAGE = 'provider_usage'
+    FINISH_LENGTH = 'finish_length'
+    FINISH_OTHER = 'finish_other'
+    REASONING = 'unexpected_reasoning'
+    MODEL_JSON = 'model_json'
+    MODEL_SCHEMA = 'model_schema'
+    MODEL_SELECTION = 'model_selection'
+    MODEL_VALIDATION = 'model_validation'
+    UNCLASSIFIED = 'unclassified'
+
+
+_RESPONSE_ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError)
 
 
 class _Paused(Exception):
@@ -92,7 +110,7 @@ class DashScope:
     def retry_after(self):
         return max(0.0, self._resume_at - time.monotonic())
 
-    async def __call__(self, body):
+    async def __call__(self, body, *, diagnose=None):
         if body.get('model') != MODEL or body.get('enable_thinking') is not False:
             raise ValueError('unexpected request')
         from .pricing import guard
@@ -115,17 +133,43 @@ class DashScope:
                 self._resume_at = max(self._resume_at, time.monotonic() + delay)
                 raise _Paused('rate_limited')
             result.raise_for_status()
-            data = result.json()
-            return decode_reply(data)
+            try:
+                data = result.json()
+            except (ValueError, RecursionError):
+                if diagnose is not None:
+                    diagnose(InvalidResponseReason.PROVIDER_JSON)
+                raise
+            return decode_reply(data, diagnose=diagnose)
 
 
-def decode_reply(data):
-    counts = data['usage']
+def decode_reply(data, *, diagnose=None):
+    def failed(reason, counts):
+        if diagnose is not None:
+            diagnose(reason)
+        return None, counts
+
+    try:
+        counts = data['usage']
+    except _RESPONSE_ERRORS:
+        if diagnose is not None:
+            diagnose(InvalidResponseReason.PROVIDER_ENVELOPE)
+        raise
+
     try:
         choice = data['choices'][0]
-        if choice['finish_reason'] != 'stop' or choice['message'].get('reasoning_content'):
-            return None, counts
-        raw = json.loads(choice['message']['content'])
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
-        raw = None
-    return raw, counts
+        finish = choice['finish_reason']
+        if finish == 'length':
+            return failed(InvalidResponseReason.FINISH_LENGTH, counts)
+        if finish != 'stop':
+            return failed(InvalidResponseReason.FINISH_OTHER, counts)
+        message = choice['message']
+        if message.get('reasoning_content'):
+            return failed(InvalidResponseReason.REASONING, counts)
+        content = message['content']
+    except _RESPONSE_ERRORS:
+        return failed(InvalidResponseReason.PROVIDER_ENVELOPE, counts)
+
+    try:
+        return json.loads(content), counts
+    except _RESPONSE_ERRORS:
+        return failed(InvalidResponseReason.MODEL_JSON, counts)

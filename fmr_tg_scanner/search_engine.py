@@ -16,12 +16,31 @@ from .channel_search import search_page
 from .html_parser import parse_tg_channel_page,ChannelUnavailableError
 from .message_reader import read_message
 from .search_discovery import aliases,index_search,name_candidates,profile_context,linked_channels,project_repositories,project_links,text_telegram_links,project_owner_links,project_release_links,query_aliases
-from .search_http import SearchHTTP,WorkBudgetReached
+from .search_http import SearchHTTP,WorkBudgetReached,SearchTransportError
 from .search_policy import analyse,target_evidence,DYNAMIC_COMMUNITY_PROJECTS
 from .search_store import SearchStore
 from .trial import atomic_json
 from .rule_extractor import post_ref
 from . import llm_fallback
+
+
+def failure_schedule(task, exc, adaptive):
+    """Only identical, repeated missing project metadata warrants a long pause."""
+    error = type(exc).__name__
+    retry = 86400 if error == 'MessageIdentityError' else min(86400,900*(2**min(task['attempts'],5)))
+    if not isinstance(exc, SearchTransportError):
+        return error, retry
+    retry = max(retry, exc.retry_after)
+    if not adaptive:
+        return error, retry
+    error += ':' + exc.category
+    if task['kind'] in ('readme','release_links') and exc.category in ('http_404','http_301'):
+        prior = task.get('last_error')
+        streak = 3 if prior in (error+':2',error+':3') else 2 if prior==error+':1' else 1
+        error += ':' + str(streak)
+        if streak == 3:
+            retry = max(43200,retry)
+    return error,retry
 
 
 def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,mode='adaptive',enable_llm=True,max_llm_calls=50,llm_callable=None,catalogue_names=None,max_tasks_per_device=None):
@@ -40,6 +59,7 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
             public={key:value[key] for key in ('event','kind','reason','accepted','new','count','device','messages','matched_products','status') if key in value}
             print(json.dumps(public),flush=True)
     store=SearchStore(root/'search.sqlite');http=http_factory(store,emit,max_requests=max_requests,max_seconds=max_seconds)
+    preserve_observation = getattr(http,'adaptive',False) is True
     store.migrate_message_delivery()
     from .frontier_repair import repair
     invalid_tasks_retired=repair(store)
@@ -181,9 +201,10 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
             nonlocal new_products,first_product
             if not routed:
                 try:
-                    store.ingest_message(msg,enqueue_for_cleaning=True)
+                    store.ingest_message(msg,enqueue_for_cleaning=True,compare_snapshot=preserve_observation)
                 except Exception:
-                    pass
+                    if preserve_observation:
+                        raise
                 for other in targets:
                     if other!=code and target_evidence(msg,other,all_names.get(other,[]),all_names):
                         message(other,msg,source,depth,routed=True)
@@ -205,7 +226,7 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
                 'source_post_url':package['original_post_url'],'numeric_sender_id_observed':package.get('sender_id') is not None,
                 'author_identity_verified':False,'observed_text':msg['text']}
             already_product=bool(store.query('SELECT 1 FROM tg_search_records WHERE fingerprint=? AND accepted=1 LIMIT 1',(store.fingerprint(package),)))
-            changed=store.save(package,evidence,result['classification'],reason,result['accepted'])
+            changed=store.save(package,evidence,result['classification'],reason,result['accepted'],record_only=preserve_observation)
             device_funnel[code]['accepted_observations' if result['accepted'] else 'rejected:'+reason]+=1
             if result['accepted']:
                 if depth<3:
@@ -353,9 +374,12 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
                 store.finish(task,payload=payload);outcome='budget_reached';incomplete_device=code;break
             except Exception as exc:
                 reason=type(exc).__name__;failures.append({'kind':kind,'device':code,'error_type':reason})
-                if kind=='query':store.enqueue('history',code,{'channel':payload['channel'],'depth':depth,'state':{}},30)
-                retry=86400 if reason=='MessageIdentityError' else min(86400,900*(2**min(task['attempts'],5)))
-                store.finish(task,delay=retry,error=reason,payload=payload)
+                if isinstance(exc, SearchTransportError):
+                    failures[-1]['category'] = exc.category
+                if kind=='query' and not (isinstance(exc,SearchTransportError) and exc.retry_after):
+                    store.enqueue('history',code,{'channel':payload['channel'],'depth':depth,'state':{}},30)
+                saved_error,retry=failure_schedule(task,exc,preserve_observation)
+                store.finish(task,delay=retry,error=saved_error,payload=payload)
                 emit({'event':'task_failed','kind':kind,'device':code,'error_type':reason})
             task=None
         else:outcome='time_budget_reached'
@@ -368,7 +392,7 @@ def run(root,targets,*,max_requests=180,max_seconds=480,http_factory=SearchHTTP,
             updated=apply_access_policy(old,package=package)
             if updated!=old:
                 package['taxonomy']=updated
-                store.save(package,json.loads(row['evidence']),row['classification'],row['reason'],bool(row['accepted']))
+                store.save(package,json.loads(row['evidence']),row['classification'],row['reason'],bool(row['accepted']),record_only=preserve_observation)
                 row['payload']=json.dumps(package,sort_keys=True,ensure_ascii=False)
                 access_retagged+=1
         unique={}
