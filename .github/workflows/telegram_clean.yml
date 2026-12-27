@@ -10,7 +10,7 @@ name: TG · 清洗
   workflow_dispatch:
     inputs:
       smoke:
-        description: 'Synthetic Qwen check only (no queue or outbox)'
+        description: 'Qwen checks only, without cleaning or publishing'
         type: boolean
         default: false
       smoke_mode:
@@ -18,6 +18,11 @@ name: TG · 清洗
         type: choice
         options: [realtime, batch]
         default: realtime
+      comparison:
+        description: 'With smoke=true only. Read-only public post comparison without cleaner or outbox.'
+        type: choice
+        options: [disabled, first, second]
+        default: disabled
       max_calls:
         description: 'Max LLM calls per cycle (production 150; canary 5)'
         default: '150'
@@ -83,13 +88,20 @@ jobs:
     # The v1 ledger migration is a separate one-time operation. Never grant
     # recurring cleaning jobs the publisher credentials, even after a restore.
     - name: Verify synthetic release and shared traffic accounting
-      if: inputs.smoke == true
+      if: inputs.smoke == true && (!inputs.comparison || inputs.comparison == 'disabled')
       env:
         FMR_QWEN_MODE: ${{ inputs.smoke_mode || 'realtime' }}
         DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
       run: python -B -m fmr_tg_scanner.qwen_only.smoke
+    - name: Read-only paired Qwen evaluation
+      if: inputs.smoke == true && (inputs.comparison == 'first' || inputs.comparison == 'second')
+      env:
+        FMR_QWEN_MODE: realtime
+        FMR_PAIRED_FOLD: ${{ inputs.comparison == 'second' && '1' || '0' }}
+        DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+      run: python -B -m fmr_tg_scanner.qwen_only.paired
     - name: Audit local snapshots and stage changes locally
-      if: inputs.smoke != true
+      if: inputs.smoke != true && (!inputs.comparison || inputs.comparison == 'disabled')
       id: clean
       env:
         DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}

@@ -2,6 +2,7 @@
 import asyncio
 from collections import Counter
 from .pricing import guard, charge
+from .realtime import PROMPT
 from functools import partial
 import hashlib
 import json
@@ -25,6 +26,25 @@ _WITHDRAW = re.compile(
 _resume = 0.0
 
 
+_BOOL_KEYS = ('release','withdrawn','stock','gsi','paid')
+_SHAPE = ('\n返回单个 JSON 对象。无论主包类别如何，都要逐项判断 release、withdrawn、'
+                'stock、gsi、paid。五个键各出现一次，取值仅限 JSON 布尔 true 或 false。'
+                '即使其中一个条件成立也要完成所有字段。禁止用数字、字符串或 null 代替布尔值。')
+
+
+def schema_details(raw):
+    if not isinstance(raw, dict):
+        return ['not_object']
+    result = []
+    for k in _BOOL_KEYS:
+        if type(raw.get(k)) is not bool:
+            label = 'missing' if k not in raw else 'null' if raw[k] is None else 'type'
+            result.append(k+'_'+label)
+    if any(raw.get(k) is not None and raw[k] is not False for k in _BOOL_KEYS[1:]):
+        result.append('protected_signal')
+    return result
+
+
 class _InvalidModel(TransientLLMError):
     def __init__(self, reason):
         self.reason = reason
@@ -45,6 +65,8 @@ class QwenClient:
         self.billing = Counter()
         self.invalid_responses = Counter()
         self.verifications = set()
+        self.schema_details = Counter()
+        self.shape_posts = set()
         self.requests = 0
         self.retry_after = 0
 
@@ -64,7 +86,10 @@ class QwenClient:
 
     def cache_key(self, msg, base):
         profile = self.profile_for(msg)
-        data = [SPEC, base, profile, payload(msg, self.lookup, profile)]
+        first = payload(msg, self.lookup, profile)
+        if msg['post_key'] in self.shape_posts:
+            first['messages'][0]['content'] += _SHAPE
+        data = [SPEC, base, profile, first]
         return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
     def resolve(self, msg, raw):
@@ -104,6 +129,7 @@ class QwenClient:
         global _resume
         async with DashScope(self.key) as api:
             self.invalid_responses.clear()
+            self.schema_details.clear()
 
             async def one(msg):
                 response_reason = InvalidResponseReason.UNCLASSIFIED
@@ -116,6 +142,9 @@ class QwenClient:
                     if api.requests >= budget:
                         raise _Paused('verification_budget_exhausted')
                     diagnose(InvalidResponseReason.UNCLASSIFIED)
+                    if (msg['post_key'] in self.shape_posts
+                            and body['messages'][0]['content'] == PROMPT):
+                        body['messages'][0]['content'] += _SHAPE
                     raw, usage = await api(body, diagnose=diagnose)
                     try:
                         amount = charge(usage, 'realtime')
@@ -140,6 +169,8 @@ class QwenClient:
                         error = 'invalid_response'
                 if error == 'invalid_response':
                     self.invalid_responses[response_reason] += 1
+                    if response_reason is InvalidResponseReason.MODEL_SCHEMA:
+                        self.schema_details.update(schema_details(raw))
                 return dict(post_key=msg['post_key'], ok=not error, error=error,
                             raw_model=None if error else raw, usage=usage)
 

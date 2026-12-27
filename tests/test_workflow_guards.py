@@ -752,3 +752,14 @@ def test_local_workflow_python_modules_exist():
     assert dedup['permissions']=={'contents':'read'}
     steps=dedup['jobs']['dedup']['steps']
     assert 'if' not in steps[-1] and steps[-1]['with']['if-no-files-found']=='error'
+
+
+def test_paired_qwen_comparison_never_publishes_or_continues():
+    job=load('telegram_clean.yml')['jobs']['clean']
+    steps=job['steps']
+    paired=next(x for x in steps if 'qwen_only.paired' in x.get('run',''))
+    assert 'inputs.smoke == true' in paired['if'] and 'inputs.comparison' in paired['if']
+    assert set(paired['env'])=={'FMR_QWEN_MODE','FMR_PAIRED_FOLD','DASHSCOPE_API_KEY'}
+    assert paired['env']['FMR_QWEN_MODE']=='realtime'
+    assert 'inputs.smoke != true' in next(x for x in steps if x.get('id')=='clean')['if']
+    assert all("steps.clean.outcome == 'success'" in step['if'] for step in steps[steps.index(paired)+2:])

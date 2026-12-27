@@ -262,6 +262,8 @@ def clean_v2_once(
         pending_llm: list[tuple[dict[str, Any], str, bool]] = []
         in_batch_followers: dict[str, list[tuple[dict[str, Any], bool]]] = {}
 
+        from .qwen_only.shape import quota
+        shape_limit = quota() if qwen and not batch_mode and not (batches and batches.busy) else 0
         for raw_row in batch_rows:
             msg = normalize_stored_message(raw_row)
             post_key = msg["post_key"]
@@ -382,6 +384,8 @@ def clean_v2_once(
                                            process_reason="target_edited_during_inference",
                                            process_version=V2_CLEANER_VERSION, now=now_ts)
                 continue
+            # Never change a previously cached decision, an old backlog item,
+            # or a retry carrying a possible protected signal from an earlier call.
             cache_key = compute_extraction_cache_key(msg, model_name=client.model_name)
             if qwen:
                 cache_key = client.cache_key(msg, cache_key)
@@ -392,6 +396,16 @@ def clean_v2_once(
                 continue
 
             if qwen:
+                if (raw_row.get('status') == 'pending' and raw_row.get('attempts') == 0
+                        and (shape_limit is None or counts['qwen_shape_selected'] < shape_limit)):
+                    client.shape_posts.add(post_key)
+                    cache_key = client.cache_key(msg,compute_extraction_cache_key(msg, model_name=client.model_name))
+                    counts['qwen_shape_selected'] += 1
+                    cached = store.get_extraction_ledger(cache_key)
+                    if cached and isinstance(cached.get("raw_model"), dict):
+                        counts["extraction_cache_hits"] += 1
+                        ready_to_materialize.append((msg, cache_key, cached["raw_model"], audit_sampled, True))
+                        continue
                 state, result = batches.lookup(cache_key, msg) if batches else ("new", None)
                 if state == "waiting":
                     counts["batch_waiting"] += 1
@@ -456,6 +470,8 @@ def clean_v2_once(
                 counts["qwen_requests"] = client.requests
                 for reason, count in client.invalid_responses.items():
                     counts[f"qwen_invalid_response_{reason.value}"] += count
+                for field, count in client.schema_details.items():
+                    counts[f"qwen_schema_{field}"] += count
                 counts["llm_budget_deferred"] += len(messages) - len(llm_results)
                 retry_cooldown_seconds = max(retry_cooldown_seconds, client.retry_after)
             else:

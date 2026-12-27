@@ -341,3 +341,72 @@ def test_invalid_response_reason_is_aggregate_and_preserves_retry(
         ]
         assert not store.query("SELECT * FROM tg_extraction_ledger")
         assert not store.query("SELECT * FROM tg_publish_outbox")
+
+
+@pytest.mark.parametrize('flag',['stock','paid','withdrawn','gsi'])
+def test_schema_retry_never_reverses_protected_flag(queue,monkeypatch,flag):
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    run, db, calls, replies=queue
+    reply=dict(FACTS,release=None,**{flag:True})
+    replies.extend([reply,reply])
+    for ts in (110,1011):
+        with pytest.raises(TransientLLMError,match='invalid_response'):
+            run(_base_msg('channel_a',10,TEXT),now=ts)
+    assert len(calls)==2
+    assert '无论主包类别' in calls[0]['messages'][0]['content']
+    assert '无论主包类别' not in calls[1]['messages'][0]['content']
+    report=json.loads((db.parents[2]/'v2-clean-latest.json').read_text())
+    assert report['counts']['qwen_schema_release_null']==1
+    assert report['counts']['qwen_schema_protected_signal']==1
+    assert not report['outbox_new_operations']
+    with closing(EvidenceStore(db)) as store:
+        assert not store.query('select * from tg_publish_outbox')
+        assert store.query('select attempts from tg_cleaning_queue')[0]['attempts']==2
+
+
+def test_fixed_schema_detail_names_no_raw_values():
+    from fmr_tg_scanner.qwen_only.runner import schema_details
+    assert schema_details(['private'])==['not_object']
+    row=dict(FACTS,release='private',withdrawn=None)
+    del row['gsi']
+    assert schema_details(row)==['release_type','withdrawn_null','gsi_missing']
+
+
+def test_shape_per_cycle_and_sha(queue,monkeypatch,tmp_path):
+    from fmr_tg_scanner.qwen_only import shape
+    path=tmp_path/'shape.json'
+    monkeypatch.setattr(shape,'POLICY',path)
+    monkeypatch.setenv('GITHUB_SHA','a'*40)
+    for policy,want in [(None,0),({},0),({'mode':'full','sha':'b'*40},0),
+                        ({'sha':'a'*40,'mode':'full'},None),({'sha':'a'*40,'mode':'pilot'},3)]:
+        path.write_text(json.dumps(policy))
+        assert shape.quota()==want
+    run, db, calls, replies=queue
+    replies.extend([FACTS]*4)
+    report=run(*[_base_msg('channel_a',i,TEXT+f'\nChange {i}') for i in range(10,14)])
+    assert report['counts']['qwen_shape_selected']==3
+    assert len(calls)==4
+    assert sum('无论主包类别' in body['messages'][0]['content'] for body in calls)==3
+
+
+def test_paired_limits_and_no_raw_output(queue,monkeypatch,capsys):
+    from fmr_tg_scanner.qwen_only import paired
+    from fmr_tg_scanner.attributed_extractor import normalize_stored_message
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    run,db,calls,replies=queue
+    lookup=paired.DeviceLookupIndex({'garnet':['Redmi Note 13 Pro']})
+    msg=normalize_stored_message(dict(channel_username='exampledev',msg_id=1,text=TEXT+'\nprivate-text'))
+    original_sample=paired.sample
+    monkeypatch.setattr(paired,'sample',lambda root,offset:(lookup,lambda m:None,[('control',msg)]*2))
+    monkeypatch.setattr(paired,'LIMIT',2)
+    monkeypatch.setattr(paired,'cycle',lambda *args:nullcontext(SimpleNamespace(
+        counters={'clean_llm':{'requests':4,'download_bytes':300}})))
+    replies.extend([FACTS]*4)
+    paired.compare(db.parents[2],0)
+    assert ['无论主包类别' in body['messages'][0]['content'] for body in calls]==[False,True,True,False]
+    output=capsys.readouterr().out
+    assert 'paired_total' in output and 'private-text' not in output and 'exampledev' not in output
+    assert not paired.within_limit(dict(msg,raw_text='字'*14000),lookup,None)
+    with pytest.raises(ValueError):
+        original_sample(db,2)
