@@ -92,13 +92,26 @@ class SearchStore(EvidenceStore):
                     self.execute("UPDATE tg_search_tasks SET next_at=0,status='ready' WHERE key=?",(key,))
             self.set_meta('delivery_contract','telegram_message_v2');self.execute('COMMIT')
         except BaseException:self.execute('ROLLBACK');raise
-    def save(self,package,evidence,classification,reason,accepted):
+    def save(self,package,evidence,classification,reason,accepted,*,record_only=False):
         now=time.time()
         key=f"{package['device_codename']}|{package['channel_username']}|{package['msg_id']}"
         fingerprint=self.fingerprint(package)
         old=self.query('SELECT payload,accepted,evidence FROM tg_search_records WHERE key=?',(key,))
         payload=json.dumps(package,sort_keys=True,ensure_ascii=False);proof=json.dumps(evidence,sort_keys=True,ensure_ascii=False)
         changed=not old or old[0]['payload']!=payload or old[0]['accepted']!=int(accepted)
+
+        statements=[
+            ('''INSERT INTO tg_search_records VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+             accepted=excluded.accepted,fingerprint=excluded.fingerprint,payload=excluded.payload,evidence=excluded.evidence,
+             classification=excluded.classification,reason=excluded.reason,updated=excluded.updated
+             WHERE tg_search_records.payload!=excluded.payload OR tg_search_records.accepted!=excluded.accepted''',
+             (key,package['device_codename'],package['channel_username'],package['msg_id'],int(accepted),fingerprint,payload,proof,classification,reason,now))
+        ]
+        if record_only:
+            # Derived device records, cached reclassification and retags
+            # cannot supersede the observation owned by ingest_message.
+            self.execute_batch(statements)
+            return changed
 
         channel=str(package['channel_username']).strip().lower().lstrip('@')
         msg_id=int(package['msg_id'])
@@ -121,13 +134,6 @@ class SearchStore(EvidenceStore):
         body_hash=compute_shared_body_hash(msg_obj)
         existing_raw=self.query('SELECT content_revision_hash,content_revision_no,first_observed_at FROM tg_raw_messages WHERE post_key=?',(post_key,))
 
-        statements=[
-            ('''INSERT INTO tg_search_records VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
-             accepted=excluded.accepted,fingerprint=excluded.fingerprint,payload=excluded.payload,evidence=excluded.evidence,
-             classification=excluded.classification,reason=excluded.reason,updated=excluded.updated
-             WHERE tg_search_records.payload!=excluded.payload OR tg_search_records.accepted!=excluded.accepted''',
-             (key,package['device_codename'],package['channel_username'],package['msg_id'],int(accepted),fingerprint,payload,proof,classification,reason,now))
-        ]
         if not existing_raw or existing_raw[0]['content_revision_hash']!=rev_hash:
             passed_hard,hard_reason=evaluate_basic_hard_rules(msg_obj)
             blindspot=0 if passed_hard else int(is_blindspot_sample(post_key))

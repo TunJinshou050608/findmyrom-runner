@@ -11,7 +11,36 @@ from .traffic import watch
 
 
 class WorkBudgetReached(RuntimeError):pass
-class SearchTransportError(RuntimeError):pass
+class SearchTransportError(RuntimeError):
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+        # Only bounded categories enter the report. No URL, response or headers.
+        if re.fullmatch(r'HTTP [1-5][0-9]{2}', message):
+            self.category = 'http_' + message[-3:]
+        elif message in ('ConnectTimeout','ReadTimeout','WriteTimeout','PoolTimeout'):
+            self.category = 'timeout'
+        else:
+            self.category = {
+                'Non-metadata response':'content_type',
+                'Metadata body limit':'body_limit',
+                'Preview redirected away from the same public profile':'redirect',
+                'ConnectError':'connection',
+                'RemoteProtocolError':'protocol',
+            }.get(message,'transport')
+
+
+def retry_seconds(value):
+    from email.utils import parsedate_to_datetime
+    try:
+        if value.isascii() and value.isdecimal():
+            return min(604800, int(value))
+        date = parsedate_to_datetime(value)
+        if date.tzinfo:
+            return min(604800, max(0, int(date.timestamp()-time.time())+1))
+    except (ValueError, TypeError, OverflowError, OSError, AttributeError):
+        pass
+    return 0
 
 
 def metadata_url(url):
@@ -50,6 +79,9 @@ def metadata_url(url):
 class SearchHTTP:
     def __init__(self,db,emit,*,max_requests=180,max_seconds=480,client=None,clock=time.monotonic):
         self.db,self.emit,self.clock=db,emit,clock
+        from .cadence import rollout
+        stage = rollout()
+        self.adaptive = stage == 'full' or (stage == 'pilot' and os.getenv('WORKER') == '0')
         self.limit=max_requests;self.deadline=clock()+max_seconds
         self.requests=0;self.cache_hits=0;self.bytes=0;self.errors=0;self.last_request={}
         self.owned=client is None
@@ -83,9 +115,15 @@ class SearchHTTP:
                         return self.get(expected,ttl=ttl)
                     if response.status_code in (429,500,502,503,504):
                         self.errors+=1
+                        wait_for = 0
+                        if self.adaptive and response.status_code in (429,503):
+                            wait_for = retry_seconds(response.headers.get('Retry-After',''))
+                            if wait_for > 30 or wait_for >= self.deadline-self.clock():
+                                raise SearchTransportError('HTTP '+str(response.status_code), wait_for)
                         if attempt==2:raise SearchTransportError('HTTP '+str(response.status_code))
                         try:delay=min(30,max(1,float(response.headers.get('Retry-After',2**attempt))))
                         except ValueError:delay=2**attempt
+                        delay = max(delay, wait_for)
                         if os.environ.get('FMR_TEST_NO_SLEEP')!='1':time.sleep(delay)
                         continue
                     if response.status_code!=200:

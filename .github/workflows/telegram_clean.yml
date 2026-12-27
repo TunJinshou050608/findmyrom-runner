@@ -124,28 +124,13 @@ jobs:
         NEXT_BACKLOG_LIMIT: ${{ inputs.backlog_limit || '400' }}
       run: |
         set -euo pipefail
-        PENDING="$(python - <<'PY'
-        import json, os, sqlite3
-        from pathlib import Path
-        report = json.loads((Path(os.environ["FMR_TG_STATE_DIR"]) / "v2-clean-latest.json").read_text())
-        if report.get("counts", {}).get("batch_waiting"):
-            print(0)
-            raise SystemExit
-        db_path = Path(os.environ["FMR_TG_STATE_DIR"]) / "clean" / "search-v3" / "search.sqlite"
-        if not db_path.is_file():
-            print(0)
-        else:
-            with sqlite3.connect(db_path, timeout=10) as conn:
-                row = conn.execute("SELECT COUNT(*) FROM tg_cleaning_queue WHERE status = 'pending'").fetchone()
-                print(int(row[0]) if row else 0)
-        PY
-        )"
+        PENDING="$(python -B -m fmr_tg_scanner.cadence)"
         if [ "${PENDING:-0}" -le 0 ]; then
-          echo "Cleaning queue has 0 pending items; stopping chain."
+          echo "Cleaning queue has 0 eligible items; stopping chain."
           exit 0
         fi
         bash /opt/findmyrom-stock-runner/ops/actions_preflight.sh clean
-        echo "Cleaning queue still has ${PENDING} pending items; dispatching continuation."
+        echo "Cleaning queue still has ${PENDING} eligible items; dispatching continuation."
         for attempt in 1 2 3; do
           if gh workflow run telegram_clean.yml --ref main \
             -f self_continue=true \
