@@ -512,6 +512,35 @@ class EvidenceStore(SQLiteDB):
             ]
         )
 
+    def finish_qwen_confirmation(self, post_key, revision, revision_no, outcome, *, now):
+        """A supplemental response can only exclude or hold this exact first attempt."""
+        if outcome not in ('excluded_non_core_resource','excluded_paid_resource',
+                           'excluded_stock_firmware','excluded_not_release','review'):
+            raise ValueError('not an exclusion')
+        status = 'qwen_response_review' if outcome == 'review' else 'done'
+        conn = self.connection
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("""SELECT 1 FROM tg_cleaning_queue q JOIN tg_raw_messages m
+                USING(post_key,content_revision_hash,shared_body_hash)
+                WHERE q.post_key=? AND q.content_revision_hash=? AND m.content_revision_no=?
+                AND q.status='pending' AND q.attempts=0""",(post_key,revision,revision_no)).fetchone()
+            if not row:
+                conn.rollback()
+                return 'stale_response'
+            conn.execute("""UPDATE tg_cleaning_queue SET status=?,attempts=1,next_retry_at=0,
+                updated_at=?,last_error=? WHERE post_key=?""",
+                (status,now,'confirmation_conflict' if outcome=='review' else None,post_key))
+            conn.execute("""UPDATE tg_raw_messages SET process_status=?,process_reason=? WHERE post_key=?""",
+                (status if outcome=='review' else outcome,'qwen_confirmation:'+outcome,post_key))
+            if status == 'done':
+                conn.execute("DELETE FROM tg_pending_evidence_queue WHERE post_key=?", (post_key,))
+            conn.commit()
+            return status
+        except BaseException:
+            conn.rollback()
+            raise
+
     def mark_qwen_invalid_response(
         self, post_key: str, revision: str, revision_no: int, *, cooldown_seconds: int, now: float,
     ) -> str:

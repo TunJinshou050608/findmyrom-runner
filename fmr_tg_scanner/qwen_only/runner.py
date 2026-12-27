@@ -2,7 +2,6 @@
 import asyncio
 from collections import Counter
 from .pricing import guard, charge
-from .realtime import PROMPT
 from functools import partial
 import hashlib
 import json
@@ -43,6 +42,15 @@ def schema_details(raw):
     if any(raw.get(k) is not None and raw[k] is not False for k in _BOOL_KEYS[1:]):
         result.append('protected_signal')
     return result
+
+
+def needs_confirmation(msg,raw):
+    # Only the observed malformed exclusion class. All other cases retain
+    # the existing retry policy, especially ambiguous withdrawals.
+    return (isinstance(raw,dict) and 'withdrawn' in raw and raw['withdrawn'] is None
+            and not _WITHDRAW.search(msg['raw_text'])
+            and any(raw.get(k) is True for k in ('stock','gsi','paid'))
+            and all(raw.get(k) is None or type(raw[k]) is bool for k in _BOOL_KEYS))
 
 
 class _InvalidModel(TransientLLMError):
@@ -86,10 +94,7 @@ class QwenClient:
 
     def cache_key(self, msg, base):
         profile = self.profile_for(msg)
-        first = payload(msg, self.lookup, profile)
-        if msg['post_key'] in self.shape_posts:
-            first['messages'][0]['content'] += _SHAPE
-        data = [SPEC, base, profile, first]
+        data = [SPEC, base, profile, payload(msg, self.lookup, profile)]
         return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
     def resolve(self, msg, raw):
@@ -122,6 +127,22 @@ class QwenClient:
             n['decision_reason'] = 'qwen_not_release'
         return n, channel
 
+    def confirm_exclusion(self, msg, first, other):
+        if (not needs_confirmation(msg, first) or not isinstance(other,dict)
+                or not all(type(other.get(k)) is bool for k in _BOOL_KEYS)
+                or other['withdrawn'] or any(first.get(k) is not None and first[k] is not other[k]
+                                            for k in _BOOL_KEYS)):
+            return 'review'
+        try:
+            facts,_ = self.resolve(msg,other)
+        except (TransientLLMError, TypeError, KeyError, ValueError, AttributeError, IndexError, RecursionError):
+            return 'review'
+        decision = facts['decision']
+        if decision in ('excluded_non_core_resource','excluded_paid_resource',
+                        'excluded_stock_firmware','excluded_not_release'):
+            return decision
+        return 'review'
+
     def extract_batch(self, messages, budget):
         return asyncio.run(self._batch(messages, budget))
 
@@ -132,6 +153,8 @@ class QwenClient:
             self.schema_details.clear()
 
             async def one(msg):
+                used = 0
+                first_cost = 0
                 response_reason = InvalidResponseReason.UNCLASSIFIED
 
                 def diagnose(reason):
@@ -139,18 +162,19 @@ class QwenClient:
                     response_reason = reason
 
                 async def request(body):
-                    if api.requests >= budget:
+                    nonlocal used, first_cost
+                    if api.requests >= budget or used >= 2:
                         raise _Paused('verification_budget_exhausted')
                     diagnose(InvalidResponseReason.UNCLASSIFIED)
-                    if (msg['post_key'] in self.shape_posts
-                            and body['messages'][0]['content'] == PROMPT):
-                        body['messages'][0]['content'] += _SHAPE
+                    used += 1
                     raw, usage = await api(body, diagnose=diagnose)
                     try:
                         amount = charge(usage, 'realtime')
                     except ValueError:
                         diagnose(InvalidResponseReason.USAGE)
                         raise
+                    if used == 1:
+                        first_cost = amount["estimated_nano_cny"]
                     self.meter(amount)
                     return raw, usage
 
@@ -167,12 +191,38 @@ class QwenClient:
                             IndexError, RecursionError):
                         diagnose(InvalidResponseReason.MODEL_VALIDATION)
                         error = 'invalid_response'
+                confirmation = None
+                if (error == 'invalid_response' and response_reason is InvalidResponseReason.MODEL_SCHEMA
+                        and msg['post_key'] in self.shape_posts and used == 1 and budget >= 2
+                        and msg['post_key'] not in self.verifications and needs_confirmation(msg,raw)):
+                    # No recursive verification. Reuse the existing two-call allowance.
+                    self.schema_details.update(schema_details(raw))
+                    self.schema_details['checks'] += 1
+                    self.schema_details['shared_first_nano_cny'] += first_cost
+
+                    async def confirm_request(_):
+                        body = payload(msg,self.lookup,self.profile_for(msg))
+                        body['messages'][0]['content'] += _SHAPE
+                        return await request(body)
+
+                    problem, other, extra = await fetch(msg,self.lookup,self.profile_for(msg),
+                                                        confirm_request,verification=True)
+                    usage = dict(Counter(usage)+Counter(extra))
+                    if problem:
+                        error = problem
+                    else:
+                        confirmation = self.confirm_exclusion(msg,raw,other)
+                        if confirmation == 'review':
+                            diagnose(InvalidResponseReason.MODEL_SCHEMA)
+                        else:
+                            error = None
+                        raw = None
                 if error == 'invalid_response':
                     self.invalid_responses[response_reason] += 1
-                    if response_reason is InvalidResponseReason.MODEL_SCHEMA:
+                    if response_reason is InvalidResponseReason.MODEL_SCHEMA and not confirmation:
                         self.schema_details.update(schema_details(raw))
                 return dict(post_key=msg['post_key'], ok=not error, error=error,
-                            raw_model=None if error else raw, usage=usage)
+                            raw_model=None if error else raw, usage=usage, confirmation=confirmation)
 
             with watch(api._client, 'clean_llm'):
                 # Reserve one possible verification per message. Reuse unused slots

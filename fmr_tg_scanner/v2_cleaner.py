@@ -399,13 +399,7 @@ def clean_v2_once(
                 if (raw_row.get('status') == 'pending' and raw_row.get('attempts') == 0
                         and (shape_limit is None or counts['qwen_shape_selected'] < shape_limit)):
                     client.shape_posts.add(post_key)
-                    cache_key = client.cache_key(msg,compute_extraction_cache_key(msg, model_name=client.model_name))
                     counts['qwen_shape_selected'] += 1
-                    cached = store.get_extraction_ledger(cache_key)
-                    if cached and isinstance(cached.get("raw_model"), dict):
-                        counts["extraction_cache_hits"] += 1
-                        ready_to_materialize.append((msg, cache_key, cached["raw_model"], audit_sampled, True))
-                        continue
                 state, result = batches.lookup(cache_key, msg) if batches else ("new", None)
                 if state == "waiting":
                     counts["batch_waiting"] += 1
@@ -466,6 +460,10 @@ def clean_v2_once(
 
             messages = [msg for msg, _, _ in pending_llm]
             if qwen:
+                # Never confirm an exclusion for another post sharing the model cache.
+                for task, key, _audit in pending_llm:
+                    if in_batch_followers.get(key) and getattr(client,'shape_posts',None):
+                        client.shape_posts.discard(task['post_key'])
                 llm_results = client.extract_batch(messages, max_llm_calls)
                 counts["qwen_requests"] = client.requests
                 for reason, count in client.invalid_responses.items():
@@ -489,6 +487,22 @@ def clean_v2_once(
                     val = (res.get("usage") or {}).get(metric)
                     if type(val) is int and val >= 0:
                         token_usage[metric] += val
+                if qwen and res.get('confirmation'):
+                    if followers:
+                        raise RuntimeError('ambiguous exclusion scope')
+                    outcome = res['confirmation']
+                    status = 'preview' if dry_run else store.finish_qwen_confirmation(
+                        post_key, msg['content_revision_hash'], int(msg.get('content_revision_no') or 1),
+                        outcome, now=now_ts)
+                    counts['qwen_confirmation_'+status] += 1
+                    if status in ('done','preview') and outcome != 'review':
+                        ok_in_batch += 1
+                        counts['llm_calls_succeeded'] += 1
+                        counts['layer3_'+outcome] += 1
+                    else:
+                        last_err = 'invalid_response'
+                        counts['llm_calls_failed_'+status] += 1
+                    continue
                 if res["ok"] and isinstance(res.get("raw_model"), dict):
                     ok_in_batch += 1
                     counts["llm_calls_succeeded"] += 1

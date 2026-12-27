@@ -92,6 +92,21 @@ def within_limit(msg, lookup, profile):
     return True
 
 
+def emit(counts, client, result, start, offset, index, group, variant, action):
+    counts['requests'] += client.requests
+    counts['nano_cny'] += client.billing['estimated_nano_cny']
+    if (result['error'] not in (None,'','invalid_response')
+            or not 1 <= client.requests <= 2
+            or client.requests != client.billing['realtime_requests']
+            or client.billing['max_input_tokens'] > 16000
+            or counts['requests'] > 124 or counts['nano_cny'] > 420000000):
+        raise RuntimeError('comparison stopped')
+    print(json.dumps(dict(event='paired_model',fold=offset,i=index,group=group,
+        arm=variant,action=action,errors={k.value:v for k,v in client.invalid_responses.items()},
+        detail=client.schema_details,ms=round((time.monotonic()-start)*1000),
+        billing=client.billing)),flush=True)
+
+
 def compare(root, offset):
     lookup, profile, selected = sample(root,offset)
     if len(selected) != LIMIT or not all(within_limit(m,lookup,profile(m)) for _,m in selected):
@@ -100,44 +115,40 @@ def compare(root, offset):
     counts = Counter()
     with cycle(root,'clean',None) as meter:
         for index,(group,msg) in enumerate(selected):
-            outcomes = {}
-            for variant in (('base','shape') if index%2 == 0 else ('shape','base')):
-                client = QwenClient(lookup,profile,registry)
-                if client.mode != 'realtime':
-                    raise ValueError('realtime only')
-                client.ensure_configured()
-                if variant == 'shape':
-                    client.shape_posts.add(msg['post_key'])
-                start = time.monotonic()
-                result, = client.extract_batch([msg],2)
-                counts['requests'] += client.requests
-                counts['nano_cny'] += client.billing['estimated_nano_cny']
-                if (result['error'] not in (None,'','invalid_response')
-                        or not 1 <= client.requests <= 2
-                        or client.requests != client.billing['realtime_requests']
-                        or client.billing['max_input_tokens'] > 16000
-                        or counts['nano_cny'] > 480000000):
-                    raise RuntimeError('comparison stopped')
-                raw = result['raw_model']
-                if raw is not None:
-                    facts,_ = client.resolve(msg,raw)
-                    action = facts['decision']
-                else:
-                    action = 'invalid'
-                outcomes[variant]=(raw,action)
-                print(json.dumps(dict(event='paired_model',fold=offset,i=index,group=group,
-                    arm=variant,action=action,errors={k.value:v for k,v in client.invalid_responses.items()},
-                    detail=client.schema_details,ms=round((time.monotonic()-start)*1000),
-                    billing=client.billing)),flush=True)
-            if outcomes['shape'][1]=='eligible' and outcomes['base'][1]!='eligible':
-                counts[group+'_new_eligible'] += 1
-            if outcomes['shape'][1]!='eligible' and outcomes['base'][1]=='eligible':
-                counts[group+'_lost_eligible'] += 1
-            a,b = (outcomes[v][0] for v in ('base','shape'))
-            if a and b:
-                for k in ('release','withdrawn','paid','stock','gsi','targets','version','kind'):
-                    if a.get(k) != b.get(k):
-                        counts[group+'_'+k+'_changed'] += 1
+            if counts['requests'] > 118 or counts['nano_cny'] > 390000000:
+                raise RuntimeError('comparison reserve')
+            client = QwenClient(lookup,profile,registry)
+            if client.mode != 'realtime':
+                raise ValueError('realtime only')
+            client.ensure_configured()
+            client.shape_posts.add(msg['post_key'])
+            start = time.monotonic()
+            result, = client.extract_batch([msg],2)
+            checked = client.schema_details['checks']
+            if checked:
+                if result.get('confirmation') is None or result['raw_model'] is not None:
+                    raise RuntimeError('unexpected supplemental outcome')
+                action = result['confirmation']
+            elif result['ok']:
+                action = client.resolve(msg,result['raw_model'])[0]['decision']
+            else:
+                action = 'invalid'
+            emit(counts,client,result,start,offset,index,group,'guard',action)
+            # Both paths share the exact initial response. Only when the old
+            # path failed do we measure up to two independent base retries.
+            if checked or action == 'invalid':
+                for attempt in (1,2):
+                    baseline = QwenClient(lookup,profile,registry)
+                    start = time.monotonic()
+                    old, = baseline.extract_batch([msg],2)
+                    prior = baseline.resolve(msg,old['raw_model'])[0]['decision'] if old['ok'] else 'invalid'
+                    emit(counts,baseline,old,start,offset,index,group,'retry'+str(attempt),prior)
+                    if old['ok']:
+                        break
+                if prior == 'invalid' and action not in ('review','invalid'):
+                    counts['previously_unresolved_exclusions'] += 1
+                if prior in ('eligible','withdraw') and checked:
+                    counts['baseline_late_'+prior] += 1
         recorded = meter.counters['clean_llm']
         if recorded['requests'] != counts['requests'] or not recorded['download_bytes']:
             raise RuntimeError('comparison meter mismatch')

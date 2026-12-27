@@ -1,9 +1,9 @@
-"""Freeze the first-attempt prompt rollout for the lifetime of a cleaner cycle."""
+"""Freeze the exclusion confirmation rollout for the lifetime of a cleaner cycle."""
 from pathlib import Path
 import json
 import os
 
-POLICY = Path('/etc/fmr-meter/tg-shape.json')
+POLICY = Path('/etc/fmr-meter/tg-confirm.json')
 
 
 def quota():

@@ -353,7 +353,7 @@ def test_schema_retry_never_reverses_protected_flag(queue,monkeypatch,flag):
         with pytest.raises(TransientLLMError,match='invalid_response'):
             run(_base_msg('channel_a',10,TEXT),now=ts)
     assert len(calls)==2
-    assert '无论主包类别' in calls[0]['messages'][0]['content']
+    assert '无论主包类别' not in calls[0]['messages'][0]['content']
     assert '无论主包类别' not in calls[1]['messages'][0]['content']
     report=json.loads((db.parents[2]/'v2-clean-latest.json').read_text())
     assert report['counts']['qwen_schema_release_null']==1
@@ -386,7 +386,7 @@ def test_shape_per_cycle_and_sha(queue,monkeypatch,tmp_path):
     report=run(*[_base_msg('channel_a',i,TEXT+f'\nChange {i}') for i in range(10,14)])
     assert report['counts']['qwen_shape_selected']==3
     assert len(calls)==4
-    assert sum('无论主包类别' in body['messages'][0]['content'] for body in calls)==3
+    assert sum('无论主包类别' in body['messages'][0]['content'] for body in calls)==0
 
 
 def test_paired_limits_and_no_raw_output(queue,monkeypatch,capsys):
@@ -401,12 +401,108 @@ def test_paired_limits_and_no_raw_output(queue,monkeypatch,capsys):
     monkeypatch.setattr(paired,'sample',lambda root,offset:(lookup,lambda m:None,[('control',msg)]*2))
     monkeypatch.setattr(paired,'LIMIT',2)
     monkeypatch.setattr(paired,'cycle',lambda *args:nullcontext(SimpleNamespace(
-        counters={'clean_llm':{'requests':4,'download_bytes':300}})))
+        counters={'clean_llm':{'requests':2,'download_bytes':300}})))
     replies.extend([FACTS]*4)
     paired.compare(db.parents[2],0)
-    assert ['无论主包类别' in body['messages'][0]['content'] for body in calls]==[False,True,True,False]
+    assert ['无论主包类别' in body['messages'][0]['content'] for body in calls]==[False,False]
     output=capsys.readouterr().out
     assert 'paired_total' in output and 'private-text' not in output and 'exampledev' not in output
     assert not paired.within_limit(dict(msg,raw_text='字'*14000),lookup,None)
     with pytest.raises(ValueError):
         original_sample(db,2)
+
+
+@pytest.mark.parametrize('second,expected',[
+    (dict(FACTS,gsi=True),'done'),
+    (dict(FACTS,gsi=True,withdrawn=None),'qwen_response_review'),
+    (dict(FACTS,gsi=True,withdrawn=True),'qwen_response_review'),
+    (dict(FACTS,gsi=True,release=False),'qwen_response_review'),
+    (dict(FACTS,gsi=True,paid=True),'qwen_response_review'),
+    (dict(FACTS),'qwen_response_review'),
+])
+def test_confirmation_no_ledger_or_outbox(queue,monkeypatch,second,expected):
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    run,db,calls,replies=queue
+    replies.extend([dict(FACTS,gsi=True,withdrawn=None),second])
+    if expected=='done':
+        run(_base_msg('channel_a',10,TEXT))
+    else:
+        with pytest.raises(TransientLLMError,match='invalid_response'):
+            run(_base_msg('channel_a',10,TEXT))
+    report=json.loads((db.parents[2]/'v2-clean-latest.json').read_text())
+    assert report['counts']['qwen_confirmation_'+expected]==1
+    assert report['counts']['qwen_schema_checks']==1
+    assert report['billing']['realtime_requests']==2
+    assert report['token_usage']['total_tokens']==140
+    assert len(calls)==2 and '无论主包类别' in calls[1]['messages'][0]['content']
+    with closing(EvidenceStore(db)) as store:
+        assert not store.query('select * from tg_publish_outbox')
+        assert not store.query('select * from tg_extraction_ledger')
+        assert store.query('select status from tg_cleaning_queue')[0]['status']==expected
+        assert store.query('select process_status from tg_raw_messages')[0]['process_status']==(
+            'excluded_non_core_resource' if expected=='done' else expected)
+
+
+def test_confirmation_rejects_stale_and_bad_outcome(queue):
+    _,db,_,_=queue
+    with closing(EvidenceStore(db)) as store:
+        store.ingest_message(_base_msg('channel_a',10,TEXT))
+        row=store.query('select * from tg_raw_messages')[0]
+        args=row['post_key'],row['content_revision_hash'],row['content_revision_no']
+        with pytest.raises(ValueError):
+            store.finish_qwen_confirmation(*args,'eligible',now=1)
+        store.ingest_message(_base_msg('channel_a',10,TEXT+' edited'))
+        assert store.finish_qwen_confirmation(*args,'excluded_paid_resource',now=2)=='stale_response'
+        assert store.query('select status,attempts from tg_cleaning_queue')==[dict(status='pending',attempts=0)]
+
+
+def test_confirmation_rate_limit_and_usage(queue,monkeypatch):
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    run,db,calls,replies=queue
+    replies.extend([dict(FACTS,gsi=True,withdrawn=None),429])
+    with pytest.raises(TransientLLMError,match='rate_limited'):
+        run(_base_msg('channel_a',10,TEXT))
+    assert len(calls)==2
+    report=json.loads((db.parents[2]/'v2-clean-latest.json').read_text())
+    assert report['billing']['realtime_requests']==1
+    assert report['token_usage']['total_tokens']==70
+    assert report['counts']['qwen_requests']==2
+    with closing(EvidenceStore(db)) as store:
+        assert store.query('select status from tg_cleaning_queue')[0]['status']=='retry_wait'
+
+
+def test_confirmation_preserves_single_request_budget(queue,monkeypatch):
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    run,db,calls,replies=queue
+    replies.extend([dict(FACTS,gsi=True,withdrawn=None)])
+    with pytest.raises(TransientLLMError,match='invalid_response'):
+        run(_base_msg('channel_a',10,TEXT),max_llm_calls=1)
+    assert len(calls)==1
+    with closing(EvidenceStore(db)) as store:
+        assert store.query('select status from tg_cleaning_queue')[0]['status']=='retry_wait'
+
+
+def test_duplicate_cache_key_cannot_confirm_for_two_posts(queue,monkeypatch):
+    from fmr_tg_scanner.qwen_only.runner import QwenClient
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    monkeypatch.setattr(QwenClient,'cache_key',lambda *args:'duplicate')
+    run,db,calls,replies=queue
+    replies.extend([dict(FACTS,gsi=True,withdrawn=None)])
+    with pytest.raises(TransientLLMError,match='invalid_response'):
+        run(*[_base_msg(ch,10,TEXT) for ch in ('channel_a','channel_b')])
+    assert len(calls)==1
+    with closing(EvidenceStore(db)) as store:
+        assert store.query('select status from tg_cleaning_queue')==[{'status':'retry_wait'}]*2
+
+
+@pytest.mark.parametrize('flag',['stock','paid','gsi'])
+def test_protected_signal_changing_to_open_never_publishes(queue,monkeypatch,flag):
+    monkeypatch.setattr('fmr_tg_scanner.qwen_only.shape.quota',lambda:3)
+    run,db,calls,replies=queue
+    replies.extend([dict(FACTS,withdrawn=None,**{flag:True}),FACTS])
+    with pytest.raises(TransientLLMError,match='invalid_response'):
+        run(_base_msg('channel_a',10,TEXT))
+    assert len(calls)==2
+    with closing(EvidenceStore(db)) as store:
+        assert store.query('select status from tg_cleaning_queue')==[{'status':'qwen_response_review'}]
+        assert not store.query('select * from tg_publish_outbox')
