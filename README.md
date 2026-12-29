@@ -77,6 +77,14 @@ runtime/configuration failure, and 2 for invalid CLI arguments.
 
 ## Verification
 
+Git tracks `ops/run_local_collect.sh` as an executable regular file (`100755`).
+A private checkout under `umask 077` can give it mode `0700`. The owner must
+be able to read and execute it. Group or other write access, special bits and
+symlinks fail verification. Keep the checkout's permissions intact. For a
+service installation, separately verify that the service account can traverse
+the parent directories and read the launcher through Bash. Preserve the
+deployment's required ownership and mode.
+
 ```sh
 pytest -v
 python verify_sp02.py

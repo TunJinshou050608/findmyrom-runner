@@ -381,11 +381,35 @@ def test_workflow_pipeline_cli_args_never_drift(monkeypatch, tmp_path: Path):
     assert captured_publish[0]['db'].closed is True
 
 
+def _safe_checkout_executable(mode: int) -> bool:
+    # A private checkout may mask group/other access. Require owner read and
+    # execute, and reject special bits, non-regular files and outside writers.
+    return (stat.S_ISREG(mode) and mode & 0o500 == 0o500
+            and not (stat.S_IMODE(mode) & ~0o755))
+
+
+def test_collect_script_checkout_permissions():
+    # A sandbox may strip set-id bits on chmod, so test the policy directly.
+    for mode in (0o755, 0o750, 0o700, 0o500):
+        assert _safe_checkout_executable(stat.S_IFREG | mode), oct(mode)
+    assert not _safe_checkout_executable(stat.S_IFLNK | 0o755)
+    for mode in (0o644, 0o100, 0o775, 0o757, 0o4755, 0o2755, 0o1755):
+        assert not _safe_checkout_executable(stat.S_IFREG | mode), oct(mode)
+
+
 def test_local_collect_script_and_vendors_yaml_contract():
     script = ROOT / 'ops' / 'run_local_collect.sh'
-    assert script.is_file(), 'ops/run_local_collect.sh must exist'
-    mode = stat.S_IMODE(script.stat().st_mode)
-    assert mode == 0o755, f'Expected mode 0o755, got {oct(mode)}'
+    permissions = script.lstat().st_mode
+    assert _safe_checkout_executable(permissions), f'Unsafe checkout mode: {stat.filemode(permissions)}'
+    # A Git checkout has an independent executable flag. Offline source
+    # copies lack an index and still get the filesystem and syntax checks.
+    if (ROOT / '.git').exists():
+        entry = subprocess.check_output(
+            ['git', '--no-optional-locks', 'ls-files', '--stage', '--error-unmatch', '--', script.relative_to(ROOT)],
+            cwd=ROOT, text=True,
+        )
+        mode, _, stage, _ = entry.split()
+        assert (mode, stage) == ('100755', '0'), entry
 
     syntax = subprocess.run(['bash', '-n', str(script)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
